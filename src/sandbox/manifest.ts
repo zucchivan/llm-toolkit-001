@@ -458,18 +458,27 @@ function assertLocalBundleManifest(value: unknown, version: string): asserts val
 		throw new Error("invalid local bundle manifest fields");
 	}
 	if (value.platform !== "linux-x64") throw new Error("unsupported local bundle platform");
-	const abi = value.abi;
+	assertLocalBundleAbi(value.abi);
+	const sources = validateBundleSources(value.sources);
+	if (typeof value.releaseSource !== "string" || sources.get(value.releaseSource) !== version) {
+		throw new Error("local bundle release source must pin the selected version");
+	}
+	validateBundleFiles(value.files, sources);
+}
+
+function assertLocalBundleAbi(abi: unknown): void {
 	if (!hasBundleFields(abi, ["guest", "guestGlibc", "guestProtocol", "host", "hostMinGlibc", "launcherProtocol"]) ||
 		abi.guest !== "gnu" || abi.host !== "gnu" || abi.guestProtocol !== GUEST_PROTOCOL_VERSION || abi.launcherProtocol !== 1 ||
 		typeof abi.guestGlibc !== "string" || !GLIBC_VERSION.test(abi.guestGlibc) ||
 		typeof abi.hostMinGlibc !== "string" || !GLIBC_VERSION.test(abi.hostMinGlibc)) {
 		throw new Error("unsupported local bundle ABI");
 	}
-	const sources = validateBundleSources(value.sources);
-	if (typeof value.releaseSource !== "string" || sources.get(value.releaseSource) !== version) {
-		throw new Error("local bundle release source must pin the selected version");
-	}
-	validateBundleFiles(value.files, sources);
+}
+
+/** Check projected inventory before release provenance is available. */
+export function validateLocalBundleInventory(abi: unknown, files: unknown, sourceIds: readonly string[]): void {
+	assertLocalBundleAbi(abi);
+	validateBundleFiles(files, new Set(sourceIds));
 }
 
 function assertCanonicalBundle(bytes: Uint8Array, manifest: LocalBundleManifest): void {
@@ -543,7 +552,7 @@ function isBundleUri(value: unknown): value is string {
 	}
 }
 
-function validateBundleFiles(value: unknown, sources: ReadonlyMap<string, string>): void {
+function validateBundleFiles(value: unknown, sources: Pick<ReadonlySet<string>, "has">): void {
 	if (!Array.isArray(value) || value.length === 0 || value.length > BUNDLE_MAX_FILES) {
 		throw new Error("invalid local bundle file count");
 	}
@@ -586,7 +595,7 @@ function isHostBundleRole(role: BundleFileRole): boolean {
 	return role === "launcher" || role === "bwrap";
 }
 
-function assertBundleFile(value: unknown, sources: ReadonlyMap<string, string>): asserts value is LocalBundleFile {
+function assertBundleFile(value: unknown, sources: Pick<ReadonlySet<string>, "has">): asserts value is LocalBundleFile {
 	const fields = ["path", "mode", "role", "sha256", "size", "source"];
 	if (isRecord(value) && value.role === "dependency") fields.push("lockfile");
 	if (!hasBundleFields(value, fields) || !isBundleRole(value.role)) throw new Error("invalid local bundle file fields or role");

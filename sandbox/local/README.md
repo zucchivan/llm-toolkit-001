@@ -73,10 +73,205 @@ There is no automatic upgrade/overwrite/GC or project-config installation path.
 Before setup approval, present:
 
 - exact compiler/target/dependency and bundle versions;
-- asset sources, authenticity method and measured canonical inventory/hashes;
+- asset sources, authenticity method and available input hashes, with the
+  measured canonical inventory required before later installation;
 - safe absolute installation destinations outside the target and their modes;
 - literal build/install commands and any requested privileges;
 - exact proposed host-profile diff and how existing selections are preserved.
+
+## S3 first-phase D1 input plan for review
+
+**Operator disposition — signing deferred.** Keep the prepared unsigned
+plan and three schedules in the local evidence holding directory. Repository
+work and synthetic S3 tests can continue. First-phase acquisition, payload
+verification and private composition remain blocked until Ivan independently
+reviews and signs the exact inputs, the signature and pins verify, and Ivan
+separately approves execution. When resuming, recheck retained inputs, host
+pins and Sigstore freshness. Refresh and review any changed signed inputs
+before signing.
+
+The JSON block is the exact unsigned `input-plan.json` review envelope,
+encoded as UTF-8 with one final LF. It binds the active [evidence and
+recipe](../../docs/engineering-plan/evidence/M1-P03.md#d1-command-staging-and-readiness)
+and the three exact exported schedules. Ivan's detached signature covers
+the explicit retained-launcher statement, the Rust exception and the
+scoped npm dispositions. Confirm the independent retained-output
+measurements before signing. A verified signature binds the input choices.
+Explicit D1 execution approval is separate.
+
+```json
+{
+  "schemaVersion": 1,
+  "purpose": "M1-P03 S3 first-phase D1 input review",
+  "bundle": {
+    "version": "1.0.0",
+    "platform": "linux-x64",
+    "abi": "gnu"
+  },
+  "checkout": {
+    "path": "/home/ivan/Projetos/llm-toolkit-001",
+    "branch": "feature/m1-p03-s3-bundle",
+    "startingCommit": "4d9f513fd26dbc7dfb756fded30ba9cd3a10ef90"
+  },
+  "recipe": {
+    "path": "docs/engineering-plan/evidence/M1-P03.md",
+    "sha256": "3f0e2d1f6c0a19c2ba9df46983d9114525e7de2bf18e35e58fcd6ce4bb0f64b5",
+    "section": "D1 command staging and readiness",
+    "stopBefore": "Later phase reference only"
+  },
+  "source": {
+    "commit": "9d58f8aa10cb25f12c21a8de0686f1c6ad7ea347",
+    "tree": "43743ae8c7453ce085bc2e69e75d8e67d51d2c29",
+    "sourceTree": "fde7d82d0d38d208a3e42d56cc5a256e97a60916",
+    "composerSha256": "4ba88299da3ab91831e0b33fe22ed959b224db84f37eec460d75731226bcfd64",
+    "helperCompilerConfigSha256": "f8c15e9c47ea3501580678f5d7439b7b887a29d11397728c7272de2070ad061e",
+    "inventoryValidatorSha256": "e8acad76da52f0e198d7537c9e023f0e205535e2ea9f1e9a47588f43f07ca350"
+  },
+  "host": {
+    "uid": 1000,
+    "gid": 1000,
+    "kernel": "6.8.0-106-generic",
+    "architecture": "x86_64",
+    "filesystem": "ext4",
+    "hostBaselineSha256": "103ee684bb866e5fd0a57983c7342e83da32f52a708eb6057ddfffe5a80a3f59",
+    "privilege": "ordinary operator UID only"
+  },
+  "destinations": {
+    "privateRoot": "/home/ivan/.llm-toolkit-001",
+    "workspace": "/home/ivan/.llm-toolkit-001/local-setup/1.0.0",
+    "signedInputHolding": "/home/ivan/.llm-toolkit-001-d1-evidence",
+    "workspaceDirectoryMode": "0700",
+    "firstPhaseOutputs": [
+      "compose-a",
+      "compose-b",
+      "review/inventory-a.tsv",
+      "review/inventory-b.tsv"
+    ]
+  },
+  "scopes": {
+    "authorizeThrough": "two matching independently measured private inventories",
+    "network": "only the exact acquisition schedule, with no redirects",
+    "maximumAcquisitionBytes": 536870912,
+    "maximumCompressedArchiveBytes": 67108864,
+    "maximumDecodedArchiveBytes": 268435456,
+    "maximumDecodedSelectedInputBytes": 4294967296,
+    "maximumArchiveMembers": 32768,
+    "excluded": [
+      "final manifest or ustar emission",
+      "wrapper preparation",
+      "live installation or recovery",
+      "repository upload",
+      "fixture creation",
+      "profile or grant enrollment",
+      "S4/S5 and later packets",
+      "release, merge, and formal PR verification"
+    ],
+    "executionAuthority": "requires separate explicit first-phase D1 approval",
+    "maximumMemberMapBytes": 16777216,
+    "maximumVendorInspectionReportBytes": 67108864
+  },
+  "schedules": {
+    "acquisition.tsv": "4c6135b5f6b353af0fa7fbf219741bad8f00271f3878b478839084579a34a462",
+    "ubuntu-plan.tsv": "417f8a757b71aa7ec4ed1cff3b89e72ed5110de1cd3e9f5659617678102bb675",
+    "npm-plan.json": "f4725060eeb2fa865dc96f7abe73b6bf180974de3857912922e2cc7e00c244ed",
+    "lockSha256": "c14b2800bf246396b1d2f2c671508385887f422c36f83cbd923abfc310b77e91"
+  },
+  "trust": {
+    "operatorPrimaryFingerprint": "3096FA058E9A586C1B94283AF39AF1E3F97B4640",
+    "operatorPublicExportSha256": "05ca0fe3c0b8fe1615535d112c323f175dbf0c17c42ed3033246be28c316f480",
+    "nodePrimaryFingerprint": "5BE8A3F6C8A5C01D106C0AD820B1A390B168D356",
+    "ubuntuPrimaryFingerprint": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+    "sigstoreRootVersions": [
+      14,
+      15,
+      16
+    ],
+    "sigstoreTimestampExpires": "2026-12-04T13:20:10Z",
+    "approvedWorkflowRows": 32
+  },
+  "npmDispositions": {
+    "registryOnlyRows": 65,
+    "historicalOnlyRows": 27,
+    "historicalOnlyRegistryOnlyRows": 25,
+    "exactScope": "the pinned npm-plan.json rows and bundle 1.0.0 only",
+    "requirements": "registry signatures and tarball SHA-512 for all rows; both attestations for 32; verified pre-expiry publish timestamps for the two attested historical-only rows"
+  },
+  "retainedLauncher": {
+    "disposition": "I independently measured the exact retained output and accept its historical S2 qualification. The build log is unsigned and the original compiler and sysroot closure is incomplete.",
+    "selectedCopy": "/tmp/kit-p03-s2-review.ouqhWFyH/release-a/target/x86_64-unknown-linux-gnu/release/kit-local-launcher",
+    "corroboratingCopy": "/tmp/kit-p03-s2-review.ouqhWFyH/release-b/target/x86_64-unknown-linux-gnu/release/kit-local-launcher",
+    "bytes": 474880,
+    "sha256": "14a6313e97c59e03b8267a5f99fd92f15ae885f3d06c01f9fbd636012e21da82",
+    "launcherTree": "be5f2a6bd502b23bd1eca05c143642f1081def1b",
+    "buildLogSha256": "355c9083230d7dd1f2cbe27433624e4d6a5a58b15cb4a3a93f75557b64c49c9d",
+    "rustDistributionSha256": "98ee6bec240e1cfe944f17e7092412dc5ef6e008484bb668c6936d35a7d15acd",
+    "rustSignatureSha256": "4571a2a30940036f8251550dfae46e3d16782570a332cc4ab2faffe13f0c9c96",
+    "rustPrimaryFingerprint": "108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE",
+    "rustPublicKeySha256": "e54b09a439647e006b4831eec9785cbaaf3e07ab371c3a6ee6a68e1bdb9fbc6b"
+  },
+  "retainedLibcException": {
+    "version": "0.2.189",
+    "url": "https://static.crates.io/crates/libc/libc-0.2.189.crate",
+    "archiveSha256": "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2",
+    "cargoLockSha256": "f2e9b054edfe60016f8be988e786067d60bd79d78265b4139fe7c24dca913436",
+    "disposition": "historical checksum-only input accepted for the retained launcher in bundle 1.0.0; publisher build provenance remains unestablished"
+  },
+  "guestIdentity": {
+    "uid": 65534,
+    "gid": 65534,
+    "home": "/home/worker",
+    "shell": "/bin/bash",
+    "mode": "0644",
+    "files": {
+      "etc/passwd": "54b724d7fac1d207e6de6a61a99799d67eb37675744b3fe0e6f872ff8e407350",
+      "etc/group": "6359c4273958222578e5d134ec462295c4d1c77fad8c8ed88c8d4210f0d3e70e",
+      "etc/nsswitch.conf": "616c92fe38aee6d2c529e6e44c58f35e400f26e92860e626fc054cc4345b6d40",
+      "etc/os-release": "64e137c5a2a7777968493ff7353b8afd0e7f18ce5ab9bd2c40ddb54e8149a817"
+    }
+  },
+  "stopOn": [
+    "input, signature, host baseline or source drift",
+    "ambiguous provenance or new dependency",
+    "unapproved privilege, path or network requirement",
+    "different private inventory or different derived bytes"
+  ],
+  "deferredEvidenceRemote": "zucchivan/llm-toolkit-001-d1-evidence"
+}
+```
+
+Authoritative output basenames for review are `input-plan.json`,
+`input-plan.json.asc`, `acquisition.tsv`, `ubuntu-plan.tsv` and
+`npm-plan.json` in the separate local evidence holding repository. Keep the
+signing key in Ivan's existing signing environment. The first-phase recipe
+stops before using any final release-evidence URL, publishing a bundle, or
+writing a profile. The private GitHub evidence task remains open for the
+later release-record phase.
+
+The unsigned `input-plan.json` block is 6,283 bytes and has SHA-256
+`3d9bc2dd3e96cdf8894f085bdcfe452102dc4f0bf4576d966b42f1dce36f8938`.
+Independently measure both retained S2 launcher copies before signing.
+After reviewing the bound record, check the four prepared files in the
+local holding directory and sign only the envelope with the operator key.
+
+```bash
+set -euo pipefail
+umask 077
+hold=/home/ivan/.llm-toolkit-001-d1-evidence
+launcher=target/x86_64-unknown-linux-gnu/release/kit-local-launcher
+/usr/bin/sha256sum -- /tmp/kit-p03-s2-review.ouqhWFyH/release-{a,b}/"$launcher"
+printf '%s  %s\n' 3d9bc2dd3e96cdf8894f085bdcfe452102dc4f0bf4576d966b42f1dce36f8938 "$hold/input-plan.json" \
+    4c6135b5f6b353af0fa7fbf219741bad8f00271f3878b478839084579a34a462 "$hold/acquisition.tsv" \
+    417f8a757b71aa7ec4ed1cff3b89e72ed5110de1cd3e9f5659617678102bb675 "$hold/ubuntu-plan.tsv" \
+    f4725060eeb2fa865dc96f7abe73b6bf180974de3857912922e2cc7e00c244ed "$hold/npm-plan.json" |
+    /usr/bin/sha256sum --strict --check
+[[ ! -e "$hold/input-plan.json.asc" && ! -L "$hold/input-plan.json.asc" ]]
+/usr/bin/gpg --armor --detach-sign --local-user 3096FA058E9A586C1B94283AF39AF1E3F97B4640 \
+    --output "$hold/input-plan.json.asc" "$hold/input-plan.json"
+```
+
+The signed plan binds the three schedule digests. A single signature on the
+plan covers those schedule bytes. Verify the detached signature, export
+identity and bound input digests before requesting explicit D1 approval.
 
 ## S2 compiler and reproducible build
 
