@@ -1,17 +1,19 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import archiveFs from "node:fs";
 import { createHash } from "node:crypto";
-import { lstat, mkdtemp, open, readFile, writeFile, rm, utimes } from "node:fs/promises";
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, rename, symlink, writeFile, rm, utimes } from "node:fs/promises";
 import stagingFs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LeaseLifecycle, type CgroupOps } from "../src/sandbox/lease-lifecycle.ts";
 import { prepareLocalBundle, prepareLocalBundleArchive, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
 import { createTaskControls } from "../src/engine/controls.ts";
 import { createGuestStdioStream, parseGuestHelperArgs } from "../src/sandbox/guest-helper-main.ts";
 import { PassThrough } from "node:stream";
+import { gzipSync, zstdCompressSync } from "node:zlib";
+import { buildSync } from "esbuild";
 
 const leaseId = "b29e52e3-e584-4f14-917c-a1e07c92e754";
 
@@ -692,11 +694,480 @@ function tarArchive(...entries: Buffer[]) {
 	return Buffer.concat([...entries, Buffer.alloc(2 * TAR_BLOCK)]);
 }
 
+const unsupportedSetupTestHost = process.platform !== "linux" || process.getuid?.() === 0;
+
+describe.skipIf(unsupportedSetupTestHost)("D1 independent inventory measurement", () => {
+	it("accepts matching reviewed trees and refuses identical omissions or substitutions", async () => {
+		const packet = await readFile(new URL("../docs/engineering-plan/evidence/M1-P03.md", import.meta.url), "utf8");
+		const measurement = packet.match(/^Independently measure both trees and compare the complete regular-file\n[^]*?^```bash\n([^]*?)^```$/m)?.[1];
+		expect(measurement).toBeDefined();
+		const { manifest, assets } = testBundle();
+		const work = await mkdtemp(join(tmpdir(), "kit-d1-inventory-"));
+		try {
+			const review = join(work, "review");
+			await mkdir(review, { mode: 0o700 });
+			const variants = ["a", "b"];
+			const tree = (variant: string) => join(work, `compose-${variant}`);
+			const inventory = (variant: string) => join(review, `inventory-${variant}.tsv`);
+			for (const variant of variants) {
+				await writeFile(join(review, `member-map-${variant}.json`), JSON.stringify(manifest.files));
+				for (const asset of assets) {
+					const destination = join(tree(variant), asset.path);
+					await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+					await writeFile(destination, asset.bytes);
+					await chmod(destination, asset.mode);
+				}
+			}
+			const measure = () => spawnSync("/bin/bash", [
+				"--noprofile", "--norc", "-eu", "-o", "pipefail", "-o", "noclobber", "-c", measurement!,
+			], { encoding: "utf8", env: { LC_ALL: "C", work, review } });
+			const expected = manifest.files.map(({ path, mode, size, sha256 }) =>
+				`${path}\t${mode.toString(8).padStart(4, "0")}\t${size}\t${sha256}\n`).sort().join("");
+			const accepted = measure();
+			expect(accepted.status, accepted.stderr).toBe(0);
+			const assertRefused = async () => {
+				const refused = measure();
+				expect(refused.status).toBe(1);
+				expect(refused.stderr).toMatch(/AssertionError\s*$/);
+				expect(refused.stdout).toBe("");
+				expect(await readFile(inventory("a"), "utf8")).toBe("");
+				await expect(lstat(inventory("b"))).rejects.toMatchObject({ code: "ENOENT" });
+			};
+			const target = "guest/bin/test-tool";
+			const original = Buffer.from(assets.find((asset) => asset.path === target)!.bytes);
+			const substitute = Buffer.from(original);
+			substitute.writeUInt8(original.readUInt8(0) ^ 1, 0);
+			for (const variant of variants) {
+				expect(await readFile(inventory(variant), "utf8")).toBe(expected);
+				await rm(inventory(variant));
+				const destination = join(tree(variant), target);
+				const before = await lstat(destination);
+				await writeFile(destination, substitute);
+				const after = await lstat(destination);
+				expect({ mode: after.mode, size: after.size }).toEqual({ mode: before.mode, size: before.size });
+			}
+			await assertRefused();
+			await rm(inventory("a"));
+			for (const variant of variants) {
+				await rm(join(tree(variant), target));
+			}
+			await assertRefused();
+		} finally {
+			await rm(work, { recursive: true, force: true });
+		}
+	});
+});
+
+describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
+	const composer = fileURLToPath(new URL("../sandbox/local/compose-toolchain.ts", import.meta.url));
+
+	it("emits identical archives that the existing intake accepts", async () => {
+		const { manifest, assets } = testBundle();
+		const packed = gzipSync(tarArchive(...assets.map(({ bytes }, index) => tarEntry(`package/file-${index}`, bytes))));
+		manifest.sources[0]!.sha256 = bundleSha256(packed);
+		await withArchive(packed, async (fd, directory) => {
+			const selection = { bundleVersion: manifest.bundleVersion, abi: manifest.abi,
+				inputs: [{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) }] };
+			const map = manifest.files.map((entry, index) => ({ ...entry, input: entry.source, member: `package/file-${index}` }));
+			await writeFile(join(directory, "input.json"), JSON.stringify(selection), { mode: 0o600 });
+			await writeFile(join(directory, "map.json"), JSON.stringify(map), { mode: 0o600 });
+			await writeFile(join(directory, "release.json"), JSON.stringify({
+				releaseSource: manifest.releaseSource, sources: manifest.sources,
+			}), { mode: 0o600 });
+			const run = (...args: string[]) => {
+				const result = spawnSync(process.execPath, [composer, ...args], { encoding: "utf8", env: { LC_ALL: "C" } });
+				expect(result.stderr).toBe("");
+				expect(result.status).toBe(0);
+			};
+			for (const variant of ["a", "b"]) {
+				run("compose", "--input-plan", join(directory, "input.json"), "--inputs", directory, "--member-map",
+					join(directory, "map.json"), "--output", join(directory, variant));
+				run("emit", "--input-plan", join(directory, "input.json"), "--tree", join(directory, variant),
+					"--member-map", join(directory, "map.json"), "--release-evidence", join(directory, "release.json"),
+					"--archive", join(directory, `${variant}.tar`));
+			}
+			const first = await readFile(join(directory, "a.tar"));
+			expect(first).toEqual(await readFile(join(directory, "b.tar")));
+			expect(first).toEqual(tarArchive(tarEntry("manifest.json", bundleBytes(manifest)),
+				...assets.map(({ path, bytes, mode }) => tarEntry(path, bytes, mode))));
+			await withArchive(first, async (archiveFd) => {
+				const prepared = await prepareLocalBundleArchive(archiveFd, {
+					bundleVersion: manifest.bundleVersion, manifestSha256: bundleSha256(bundleBytes(manifest)),
+				});
+				try {
+					expect(await readFile(join(prepared.directory, "manifest.json"))).toEqual(bundleBytes(manifest));
+				} finally {
+					await rm(prepared.directory, { recursive: true, force: true });
+				}
+			});
+		});
+	});
+
+	it("refuses concatenation and unsafe discarded entries without leaving eligible output", async () => {
+		const bytes = Buffer.from("synthetic");
+		const good = gzipSync(tarArchive(tarEntry("package/member", bytes)));
+		const cases = [
+			Buffer.concat([good, good]),
+			gzipSync(tarArchive(tarEntry("package/member", bytes), tarEntry("../escape", bytes))),
+			gzipSync(tarArchive(tarEntry("package/member", bytes), tarEntry("package/member", bytes))),
+		];
+		for (const packed of cases) {
+			await withArchive(packed, async (_fd, directory) => {
+				const plan = join(directory, "input.json");
+				const map = join(directory, "map.json");
+				const output = join(directory, "projected");
+				await writeFile(plan, JSON.stringify({ bundleVersion: "0.0.1", abi: testBundle().manifest.abi, inputs: [
+					{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) },
+				] }), { mode: 0o600 });
+				await writeFile(map, JSON.stringify([{ path: "host/launcher", role: "launcher", input: "test-source", source: "test-source",
+					mode: 0o755, size: bytes.length, sha256: bundleSha256(bytes), member: "package/member" }]), { mode: 0o600 });
+				const result = spawnSync(process.execPath, [composer, "project", "--input-plan", plan, "--inputs", directory,
+					"--member-map", map, "--output", output], { encoding: "utf8", env: { LC_ALL: "C" } });
+				expect(result.status).toBe(1);
+				expect(result.stderr).toMatch(/extra compressed streams|unsafe vendor path|duplicate vendor tar member/);
+				await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
+				await expect(lstat(join(directory, "escape"))).rejects.toMatchObject({ code: "ENOENT" });
+			});
+		}
+	});
+
+	it("refuses an incomplete final inventory before allocating a composition", async () => {
+		const bytes = Buffer.from("launcher");
+		await withArchive(bytes, async (_fd, directory) => {
+			const path = join(directory, "plan.json");
+			const map = join(directory, "map.json");
+			const output = join(directory, "out");
+			const pin = bundleSha256(bytes);
+			await writeFile(path, JSON.stringify({ bundleVersion: "1.0.0", abi: testBundle().manifest.abi,
+				inputs: [{ id: "raw-launcher", file: "bundle.tar", kind: "raw", size: bytes.length, sha256: pin }] }), { mode: 0o600 });
+			await writeFile(map, JSON.stringify([{ path: "host/launcher", role: "launcher", source: "raw-launcher",
+				input: "raw-launcher", member: ".", mode: 0o755, size: bytes.length, sha256: pin }]), { mode: 0o600 });
+			const result = spawnSync(process.execPath, [composer, "compose", "--input-plan", path, "--inputs", directory,
+				"--member-map", map, "--output", output], { encoding: "utf8", env: { LC_ALL: "C" } });
+			expect(result.status).toBe(1);
+			expect(result.stderr).toMatch(/requires exactly one bwrap/);
+			await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
+		});
+	});
+
+	it("projects a candidate-sized member map larger than a manifest", async () => {
+		const bytes = Buffer.from("x");
+		const member = "package/" + "vendor".repeat(19);
+		const packed = gzipSync(tarArchive(tarEntry("package/member", bytes)));
+		await withArchive(packed, async (_fd, directory) => {
+			const path = join(directory, "plan.json");
+			const map = join(directory, "map.json");
+			const output = join(directory, "out");
+			await writeFile(path, JSON.stringify({ bundleVersion: "1.0.0", abi: testBundle().manifest.abi,
+				inputs: [{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) }] }), { mode: 0o600 });
+			const files = Array.from({ length: 12388 }, (_, index) => ({
+				path: "node_modules/" + "a".repeat(115) + "/" + index + ".js", input: "test-source",
+				source: "test-source", role: "dependency", member: "package/member",
+				size: 1, mode: 0o644, sha256: bundleSha256(bytes), lockfile: "guest/opt/kit/" + member,
+			}));
+			const mapBytes = JSON.stringify(files);
+			expect(mapBytes.length).toBeGreaterThan(4 * 1024 * 1024);
+			await writeFile(map, mapBytes, { mode: 0o600 });
+			const result = spawnSync(process.execPath, [composer, "project", "--input-plan", path, "--inputs", directory,
+				"--member-map", map, "--output", output], { encoding: "utf8", env: { LC_ALL: "C" }, timeout: 20_000 });
+			expect(result.stderr).toBe("");
+			expect(result.status).toBe(0);
+			expect(await readFile(join(output, files.at(-1)!.path))).toEqual(bytes);
+		});
+	}, 30_000);
+
+	it("refuses a complete archive with one member above the vendor count cap", async () => {
+		const entries = Array.from({ length: 32769 }, (_, index) => tarEntry("package/file-" + index, Buffer.alloc(0)));
+		const packed = gzipSync(tarArchive(...entries));
+		await withArchive(packed, async (_fd, directory) => {
+			const path = join(directory, "plan.json");
+			await writeFile(path, JSON.stringify({ bundleVersion: "1.0.0", abi: testBundle().manifest.abi,
+				inputs: [{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) }] }),
+			{ mode: 0o600 });
+			const result = spawnSync(process.execPath, [composer, "inspect", "--input-plan", path, "--inputs", directory],
+				{ encoding: "utf8", env: { LC_ALL: "C" } });
+			expect(result.status).toBe(1);
+			expect(result.stderr).toMatch(/member-count cap/);
+			expect(result.stdout).toBe("");
+		});
+	}, 30_000);
+
+	it.skipIf(!archiveFs.existsSync("/usr/bin/python3.10"))("reads one complete XZ stream and a bounded Debian archive, resolving a reviewed alias", async () => {
+		const file = Buffer.from("verified synthetic member");
+		const alias = tarHeader("./usr/bin/tool", 0, 0o755, "2");
+		alias.write("../lib/real-tool", 157, "ascii");
+		tarChecksum(alias);
+		const data = tarArchive(alias, tarEntry("./usr/lib/real-tool", file));
+		const xz = spawnSync("/usr/bin/python3.10", ["-I", "-B", "-S", "-c",
+			"import lzma,sys; sys.stdout.buffer.write(lzma.compress(sys.stdin.buffer.read()))"], { input: data });
+		expect(xz.status).toBe(0);
+		function arMember(name: string, payload: Buffer) {
+			return Buffer.concat([Buffer.from(name.padEnd(16) + "0".padEnd(12) + "0".padEnd(6) + "0".padEnd(6) +
+				"100644".padEnd(8) + String(payload.length).padEnd(10) + "`\n"), payload, Buffer.from(payload.length % 2 ? "\n" : "")]);
+		}
+		const control = zstdCompressSync(tarArchive(tarEntry("./postinst", Buffer.from("exit 90\n"))));
+		const deb = (payload: Buffer) => Buffer.concat([Buffer.from("!<arch>\n"),
+			arMember("debian-binary", Buffer.from("2.0\n")), arMember("control.tar.zst", control), arMember("data.tar.zst", payload)]);
+		for (const item of [
+			{ kind: "tar-xz", payload: xz.stdout, accepted: true },
+			{ kind: "deb", payload: deb(zstdCompressSync(data)), accepted: true },
+			{ kind: "tar-xz", payload: Buffer.concat([xz.stdout, xz.stdout]), accepted: false },
+			{ kind: "deb", payload: deb(Buffer.concat([zstdCompressSync(data), zstdCompressSync(data)])), accepted: false },
+		]) {
+			await withArchive(item.payload, async (_fd, directory) => {
+				const plan = join(directory, "input.json");
+				const map = join(directory, "map.json");
+				const output = join(directory, "projected");
+				await writeFile(plan, JSON.stringify({ bundleVersion: "0.0.1", abi: testBundle().manifest.abi, inputs: [
+					{ id: "test-source", file: "bundle.tar", kind: item.kind, size: item.payload.length, sha256: bundleSha256(item.payload) },
+				] }), { mode: 0o600 });
+				await writeFile(map, JSON.stringify([{ path: "guest/usr/bin/tool", role: "utility", input: "test-source",
+					source: "test-source", mode: 0o755, size: file.length, sha256: bundleSha256(file), member: "usr/bin/tool",
+					resolvedMember: "usr/lib/real-tool" }]), { mode: 0o600 });
+				const result = spawnSync(process.execPath, [composer, "project", "--input-plan", plan, "--inputs", directory,
+					"--member-map", map, "--output", output], { encoding: "utf8", env: { LC_ALL: "C" } });
+				if (item.accepted) {
+					expect(result.stderr).toBe("");
+					expect(result.status).toBe(0);
+					expect(await readFile(join(output, "guest", "usr", "bin", "tool"))).toEqual(file);
+					expect(await stagingFs.readdir(output)).toEqual(["guest"]);
+				} else {
+					expect(result.status).toBe(1);
+					expect(result.stderr).toMatch(/xz stream|extra frames/);
+					await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
+				}
+			});
+		}
+	});
+});
+
+const publisherCompiler = "/usr/bin/x86_64-linux-gnu-gcc-11";
+const publisherSource = fileURLToPath(new URL("../sandbox/local/install-toolchain.c", import.meta.url));
+const publisherPrerequisites = [publisherCompiler, "/usr/include/openssl/evp.h", "/usr/lib/x86_64-linux-gnu/libcrypto.so"];
+
+describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiveFs.existsSync))("native offline publisher", () => {
+	let tools: string;
+	let binary: string;
+	let node: string;
+	let nodeHash: string;
+	let verifier: string;
+	let verifierHash: string;
+
+	beforeAll(async () => {
+		tools = await mkdtemp("/tmp/kit-install-test-tools-");
+		binary = join(tools, "install-toolchain");
+		const build = spawnSync(publisherCompiler, [
+			"-B/usr/bin/", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIE", "-pie", "-fuse-ld=bfd",
+			"-fno-use-linker-plugin", "-DKIT_INSTALL_TEST_FAULTS",
+			"-o", binary, publisherSource, "-lcrypto",
+		], { env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, encoding: "utf8" });
+		expect(build.stderr).toBe("");
+		expect(build.status).toBe(0);
+		node = join(tools, "node");
+		await copyFile(process.execPath, node, archiveFs.constants.COPYFILE_FICLONE);
+		await chmod(node, 0o755);
+		nodeHash = bundleSha256(await readFile(node));
+		verifier = join(tools, "verifier.mjs");
+		const bundled = buildSync({
+			entryPoints: [fileURLToPath(new URL("../sandbox/local/compose-toolchain.ts", import.meta.url))],
+			outfile: verifier, bundle: true, format: "esm", platform: "node", metafile: true,
+		});
+		expect(Object.values(bundled.metafile.outputs).flatMap((output) => output.imports)
+			.every((item) => item.external && item.path.startsWith("node:"))).toBe(true);
+		await chmod(verifier, 0o600);
+		verifierHash = bundleSha256(await readFile(verifier));
+	}, 30_000);
+
+	afterAll(async () => {
+		if (tools) await rm(tools, { recursive: true, force: true });
+	});
+
+	async function withPublisher(run: (fixture: {
+		parent: string; stage: string; selection: ReturnType<typeof archiveBundle>["selection"];
+		receipt: string; command: (args: string[], fault?: string) => ReturnType<typeof spawnSync<string>>;
+		argumentsFor: (command: string) => string[];
+	}) => Promise<void>) {
+		const parent = await mkdtemp("/tmp/kit-install-test-destination-");
+		const { bytes, assets, selection } = archiveBundle();
+		const result = await prepareLocalBundle(bytes, assets, selection);
+		try {
+			const receipt = join(parent, "wrapper-receipt.json");
+			await writeFile(receipt, JSON.stringify(result) + "\n", { mode: 0o600 });
+			const argumentsFor = (command: string) => [
+				command, parent, selection.bundleVersion, selection.manifestSha256, node, nodeHash, verifier, verifierHash,
+				...(command === "publish" ? [receipt] : []),
+			];
+			await run({
+				parent, stage: result.directory, selection, receipt, argumentsFor,
+				command: (args, fault) => spawnSync(binary, args, {
+					encoding: "utf8", env: { LC_ALL: "C", ...(fault ? { KIT_INSTALL_TEST_STOP: fault } : {}) }, timeout: 15_000,
+				}),
+			});
+		} finally {
+			await rm(parent, { recursive: true, force: true });
+			await rm(result.directory, { recursive: true, force: true });
+		}
+	}
+
+	it("preserves occupied files, directories and symlinks and refuses a substituted stage", async () => {
+		await withPublisher(async ({ parent, stage, selection, argumentsFor, command }) => {
+			const versionPath = join(parent, selection.bundleVersion);
+			for (const occupy of [
+				() => writeFile(versionPath, "sentinel"),
+				() => mkdir(versionPath),
+				() => symlink("/not-a-bundle", versionPath),
+			]) {
+				await occupy();
+				const before = await lstat(versionPath);
+				const refused = command(argumentsFor("publish"));
+				expect(refused.status).toBe(1);
+				expect(refused.stdout).toBe("");
+				expect(refused.stderr).toMatch(/occupied destination/);
+				expect((await lstat(versionPath)).ino).toBe(before.ino);
+				await rm(versionPath, { recursive: true, force: true });
+			}
+			const payload = join(stage, "host", "bwrap");
+			await rm(payload);
+			await symlink("/etc/passwd", payload);
+			expect(command(argumentsFor("publish")).stderr).toMatch(/inventory|tree entry/);
+			await expect(lstat(versionPath)).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(lstat(join(parent, ".install-" + selection.bundleVersion, "intent.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		});
+	}, 30_000);
+
+	it("refuses malformed and mismatched preparation receipts before intent", async () => {
+		await withPublisher(async ({ parent, receipt, selection, argumentsFor, command }) => {
+			const original = await readFile(receipt, "utf8");
+			for (const invalid of [original.trimEnd(), original.replace(selection.manifestSha256, "0".repeat(64))]) {
+				await writeFile(receipt, invalid);
+				const result = command(argumentsFor("publish"));
+				expect(result.status).toBe(1);
+				expect(result.stdout).toBe("");
+				expect(result.stderr).toMatch(/invalid.*preparation receipt/);
+			}
+			await expect(lstat(join(parent, selection.bundleVersion))).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(lstat(join(parent, ".install-" + selection.bundleVersion, "intent.json"))).rejects.toMatchObject({ code: "ENOENT" });
+		});
+	});
+
+	it("refuses a wrong verifier digest before creating transaction state", async () => {
+		await withPublisher(async ({ parent, selection, argumentsFor, command }) => {
+			const args = argumentsFor("publish");
+			args[7] = "0".repeat(64);
+			const result = command(args);
+			expect(result.status).toBe(1);
+			expect(result.stderr).toMatch(/setup tool pin changed/);
+			await expect(lstat(join(parent, ".install-" + selection.bundleVersion))).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(lstat(join(parent, selection.bundleVersion))).rejects.toMatchObject({ code: "ENOENT" });
+		});
+	});
+
+	it.each(["before-intent", "after-intent", "after-attempt", "after-rename", "after-parent-sync",
+		"before-receipt-link", "before-receipt-sync", "after-receipt"])(
+		"recovers only the authorized filesystem state after %s", async (phase) => {
+			await withPublisher(async ({ parent, selection, argumentsFor, command }) => {
+				const versionPath = join(parent, selection.bundleVersion);
+				const interrupted = command(argumentsFor("publish"), phase);
+				expect(interrupted.stderr).toBe("");
+				expect(interrupted.status).toBe(86);
+				const attemptedButAbsent = phase === "after-attempt";
+				const result = command(argumentsFor("recover"));
+				if (phase === "before-intent" || attemptedButAbsent) {
+					expect(result.status).toBe(1);
+					expect(result.stdout).toBe("");
+					await expect(lstat(versionPath)).rejects.toMatchObject({ code: "ENOENT" });
+					if (attemptedButAbsent) {
+						expect(command(argumentsFor("publish")).status).toBe(1);
+						await expect(lstat(versionPath)).rejects.toMatchObject({ code: "ENOENT" });
+					}
+					return;
+				}
+				expect(result.stderr).toBe("");
+				expect(result.status).toBe(0);
+				const receipt = join(parent, ".install-" + selection.bundleVersion, "receipt.json");
+				expect(result.stdout).toBe(await readFile(receipt, "utf8"));
+				expect(await readFile(join(versionPath, "manifest.json"))).toEqual(archiveBundle().bytes);
+				await rename(versionPath, join(parent, "moved"));
+				await cp(join(parent, "moved"), versionPath, { recursive: true });
+				const substituted = command(argumentsFor("recover"));
+				expect(substituted.status).toBe(1);
+				expect(substituted.stdout).toBe("");
+				expect(substituted.stderr).toMatch(/identity changed/);
+			});
+		}, 30_000,
+	);
+
+	it("serializes competing publishers and returns one durable receipt", async () => {
+		await withPublisher(async ({ parent, selection, argumentsFor }) => {
+			function run() {
+				return new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+					const child = spawn(binary, argumentsFor("publish"), { env: { LC_ALL: "C" } });
+					let output = "";
+					child.stdout.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+					child.on("error", reject);
+					child.on("close", (code) => resolve({ code, output }));
+				});
+			}
+			const [first, second] = await Promise.all([run(), run()]);
+			expect(first.code).toBe(0);
+			expect(second).toEqual(first);
+			expect(first.output).toBe(await readFile(join(parent, ".install-" + selection.bundleVersion, "receipt.json"), "utf8"));
+			expect((await stagingFs.readdir(parent)).filter((name) => name.startsWith(".stage-"))).toEqual([]);
+		});
+	}, 30_000);
+
+	it.each(["destination", "sibling", "sibling bytes"])("refuses changed %s after the durable attempt and before rename", async (change) => {
+		await withPublisher(async ({ parent, selection, argumentsFor, command }) => {
+			const child = spawn(binary, argumentsFor("publish"), {
+				env: { LC_ALL: "C", KIT_INSTALL_TEST_PAUSE: "after-attempt" },
+			});
+			const completed = new Promise<number | null>((resolve, reject) => {
+				child.on("error", reject);
+				child.on("close", resolve);
+			});
+			try {
+				const statusFile = `/proc/${child.pid}/status`;
+				const end = Date.now() + 10_000;
+				for (;;) {
+					if (/^State:\s+T/m.test(await readFile(statusFile, "utf8"))) break;
+					if (Date.now() >= end) throw new Error("native synthetic publisher did not pause");
+					await new Promise((resolve) => setTimeout(resolve, 20));
+				}
+				const occupied = join(parent, selection.bundleVersion);
+				if (change === "destination") {
+					await writeFile(occupied, "competing destination", { flag: "wx" });
+				} else {
+					const state = join(parent, ".install-" + selection.bundleVersion);
+					const { sibling } = JSON.parse(await readFile(join(state, "intent.json"), "utf8"));
+					if (change === "sibling") {
+						await rename(join(parent, sibling), join(parent, "moved"));
+						await cp(join(parent, "moved"), join(parent, sibling), { recursive: true });
+					} else {
+						await writeFile(join(parent, sibling, "host", "bwrap"), "changed staged bytes");
+					}
+				}
+				expect(child.kill("SIGCONT")).toBe(true);
+				expect(await completed).toBe(1);
+				if (change === "destination") expect(await readFile(occupied, "utf8")).toBe("competing destination");
+				else await expect(lstat(occupied)).rejects.toMatchObject({ code: "ENOENT" });
+				expect(command(argumentsFor("recover")).status).toBe(1);
+				await expect(lstat(join(parent, ".install-" + selection.bundleVersion, "receipt.json"))).rejects
+					.toMatchObject({ code: "ENOENT" });
+			} finally {
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill("SIGKILL");
+					await completed;
+				}
+			}
+		});
+	}, 30_000);
+});
+
 async function withArchive(bytes: Buffer, run: (fd: number, directory: string) => Promise<void>) {
 	const directory = await mkdtemp(join(tmpdir(), "kit-test-archive-"));
 	try {
 		const path = join(directory, "bundle.tar");
-		await writeFile(path, bytes);
+		await writeFile(path, bytes, { mode: 0o600 });
 		const archive = await open(path, "r");
 		try {
 			await run(archive.fd, directory);
