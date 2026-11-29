@@ -277,6 +277,14 @@ function textField(bytes: Buffer) {
 	return ascii(end < 0 ? bytes : bytes.subarray(0, end));
 }
 
+function vendorTarPrefix(header: Buffer) {
+	// Some npm archives store two octal timestamps in the tail of an empty ustar prefix.
+	const prefix = header.subarray(345, 476);
+	const timestamps = header.subarray(476, 500).toString("latin1");
+	if (zeroes(prefix) && /^(?:[0-7]{11}\0){2}$/.test(timestamps)) return "";
+	return textField(header.subarray(345, 500));
+}
+
 function octal(bytes: Buffer) {
 	const field = bytes.toString("latin1");
 	requireCondition(/^ *[0-7]+[\0 ]*$/.test(field), "invalid tar octal field");
@@ -302,6 +310,17 @@ function aliasTarget(path: string, target: string, hard: boolean) {
 	return vendorPath(posix.normalize(joined).replace(/\/$/, ""));
 }
 
+// Legacy node-tar records these fields as metadata. Only path, linkpath and size
+// can affect member interpretation, and their existing validation still applies.
+const legacyPaxFields = new Set([
+	"NODETAR.depth", "NODETAR.follow", "NODETAR.ignoreFiles.0", "NODETAR.ignoreFiles.1", "NODETAR.ignoreFiles.2",
+	"NODETAR.package.name", "NODETAR.package.version", "NODETAR.package.description", "NODETAR.package.main",
+	"NODETAR.package.scripts.test", "NODETAR.package.repository", "NODETAR.package.keywords.0",
+	"NODETAR.package.keywords.1", "NODETAR.package.keywords.2", "NODETAR.package.keywords.3",
+	"NODETAR.package.author", "NODETAR.package.license", "NODETAR.package.devDependencies.mocha",
+	"NODETAR.type", "NODETAR.blksize", "NODETAR.blocks", "SCHILY.dev", "SCHILY.nlink", "SCHILY.ino",
+]);
+
 function pax(bytes: Buffer) {
 	const fields = new Map<string, string>();
 	for (let offset = 0; offset < bytes.length;) {
@@ -316,7 +335,8 @@ function pax(bytes: Buffer) {
 		const name = statement.slice(0, separator);
 		const value = statement.slice(separator + 1);
 		requireCondition(separator > 0 && !fields.has(name) &&
-			["path", "linkpath", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "size"].includes(name), "unsupported PAX field");
+			(["path", "linkpath", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "size"].includes(name) ||
+				legacyPaxFields.has(name)), "unsupported PAX field");
 		if (["mtime", "atime", "ctime"].includes(name)) requireCondition(/^-?[0-9]+(?:\.[0-9]+)?$/.test(value), "invalid PAX timestamp");
 		if (["size", "uid", "gid"].includes(name)) requireCondition(/^[0-9]+$/.test(value), "invalid PAX number");
 		fields.set(name, value);
@@ -325,7 +345,15 @@ function pax(bytes: Buffer) {
 	return fields;
 }
 
-function tar(bytes: Buffer, chargeMember?: () => void) {
+// These authenticated legacy npm archives each contain one redundant spelling.
+const legacyDuplicateArchives = new Set([
+	"7dd4a61668a9a4e8d4e903f1a254f94d53dafd3f316f2b9b597c5ad8c79cb57e",
+	"960f89e8e5240882f64249d04a538421dd39d62ffacc138544647cc3251bc0e0",
+]);
+const legacyDuplicatePath = "package/dist/index.js";
+
+function tar(bytes: Buffer, chargeMember?: () => void, allowLegacyDuplicate = false) {
+	let duplicate: Extract<Member, { type: "file" }> | undefined;
 	const members = new Map<string, Member>();
 	let count = 0;
 	let metadata = new Map<string, string>();
@@ -334,6 +362,12 @@ function tar(bytes: Buffer, chargeMember?: () => void) {
 		if (zeroes(header)) {
 			requireCondition(!metadata.size && bytes.length % block === 0 && zeroes(bytes.subarray(offset)),
 				"nonzero trailing tar data or pending metadata");
+			if (allowLegacyDuplicate) {
+				const canonical = members.get(legacyDuplicatePath);
+				requireCondition(duplicate && canonical?.type === "file" &&
+					duplicate.mode === canonical.mode && duplicate.bytes.equals(canonical.bytes),
+					"legacy duplicate does not match canonical member");
+			}
 			return members;
 		}
 		requireCondition(++count <= 32768, "tar exceeds member-count cap");
@@ -362,8 +396,17 @@ function tar(bytes: Buffer, chargeMember?: () => void) {
 			continue;
 		}
 		const leaf = textField(header.subarray(0, 100));
-		const prefix = magic === "ustar\0" + "00" ? textField(header.subarray(345, 500)) : "";
-		const path = vendorPath(metadata.get("path") ?? (prefix ? prefix + "/" + leaf : leaf), type === "5");
+		const prefix = magic === "ustar\0" + "00" ? vendorTarPrefix(header) : "";
+		const archivePath = metadata.get("path") ?? (prefix ? prefix + "/" + leaf : leaf);
+		if (allowLegacyDuplicate && archivePath === "package/./dist/index.js") {
+			requireCondition(!duplicate && metadata.size === 0 && (type === "0" || type === "\0") &&
+				zeroes(header.subarray(157, 257)), "unexpected legacy duplicate record");
+			const mode = octal(header.subarray(100, 108));
+			requireCondition(mode <= 0o7777, "invalid vendor file mode");
+			duplicate = { type: "file", bytes: payload, mode };
+			continue;
+		}
+		const path = vendorPath(archivePath, type === "5");
 		requireCondition(!members.has(path), "duplicate vendor tar member");
 		if (type === "0" || type === "\0") {
 			requireCondition(!metadata.has("linkpath") && zeroes(header.subarray(157, 257)), "link metadata on regular file");
@@ -438,7 +481,8 @@ function scanInputs(plan: InputPlan, directory: string, use: (input: Input, memb
 				use(input, new Map([[".", { type: "file", bytes, mode: 0o600 }]]));
 			} else {
 				const entries = input.kind === "deb" ? deb(bytes, decode) :
-					tar(decode(input.kind === "tar-xz" ? "xz" : "gz", bytes));
+					tar(decode(input.kind === "tar-xz" ? "xz" : "gz", bytes), undefined,
+						input.kind === "tar-gzip" && legacyDuplicateArchives.has(input.sha256));
 				use(input, entries);
 			}
 		}

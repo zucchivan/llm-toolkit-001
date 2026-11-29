@@ -803,6 +803,122 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 		});
 	});
 
+	it("accepts only the reviewed legacy PAX keys and still rejects unsafe PAX paths", async () => {
+		const record = (key: string, value: string) => {
+			const body = ` ${key}=${value}\n`;
+			for (let length = body.length + 1; ; length++) {
+				if (String(length).length + body.length === length) return String(length) + body;
+			}
+		};
+		for (const [metadata, failure] of [
+			[record("NODETAR.depth", "1") + record("SCHILY.ino", "123"), undefined],
+			[record("NODETAR.unreviewed", "1"), /unsupported PAX field/],
+			[record("NODETAR.depth", "1") + record("path", "../escape"), /unsafe vendor path/],
+		] as const) {
+			const payload = Buffer.from(metadata);
+			const packed = gzipSync(tarArchive(Buffer.concat([
+				tarHeader("pax", payload.length, 0o644, "x"), payload, Buffer.alloc(TAR_BLOCK - payload.length),
+			]), tarEntry("package/member", Buffer.from("content"))));
+			await withArchive(packed, async (_fd, directory) => {
+				const plan = join(directory, "input.json");
+				await writeFile(plan, JSON.stringify({ bundleVersion: "0.0.1", abi: testBundle().manifest.abi, inputs: [
+					{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) },
+				] }), { mode: 0o600 });
+				const result = spawnSync(process.execPath, [composer, "inspect", "--input-plan", plan, "--inputs", directory],
+					{ encoding: "utf8", env: { LC_ALL: "C" } });
+				if (failure) {
+					expect(result.status).toBe(1);
+					expect(result.stderr).toMatch(failure);
+				} else {
+					expect(result.stderr).toBe("");
+					expect(result.status).toBe(0);
+					expect(JSON.parse(result.stdout).inventory[0].path).toBe("package/member");
+				}
+			});
+		}
+	});
+
+	it("accepts vendor timestamps in an empty ustar prefix and rejects ambiguous padding", async () => {
+		const header = tarHeader("package/member", 0);
+		header.write("15270440050\0".repeat(2), 476, 24, "ascii");
+		tarChecksum(header);
+		const invalid = Buffer.from(header);
+		invalid[499] = 0x78;
+		tarChecksum(invalid);
+		const ambiguous = Buffer.from(header);
+		ambiguous.write("package", 345, "ascii");
+		tarChecksum(ambiguous);
+		for (const [entry, accepted] of [[header, true], [invalid, false], [ambiguous, false]] as const) {
+			const packed = gzipSync(tarArchive(entry));
+			await withArchive(packed, async (_fd, directory) => {
+				const plan = join(directory, "input.json");
+				await writeFile(plan, JSON.stringify({ bundleVersion: "0.0.1", abi: testBundle().manifest.abi, inputs: [
+					{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) },
+				] }), { mode: 0o600 });
+				const result = spawnSync(process.execPath, [composer, "inspect", "--input-plan", plan, "--inputs", directory],
+					{ encoding: "utf8", env: { LC_ALL: "C" } });
+				if (accepted) {
+					expect(result.stderr).toBe("");
+					expect(result.status).toBe(0);
+					expect(JSON.parse(result.stdout).inventory[0].path).toBe("package/member");
+				} else {
+					expect(result.status).toBe(1);
+					expect(result.stderr).toMatch(/nonzero bytes after tar text terminator/);
+				}
+			});
+		}
+	});
+
+	it.each([
+		{ listed: false, value: "content", mode: 0o644, failure: /unsafe vendor path/ },
+		{ listed: true, value: "content", mode: 0o644, failure: undefined },
+		{ listed: true, value: "changed", mode: 0o644, failure: /legacy duplicate does not match/ },
+		{ listed: true, value: "content", mode: 0o755, failure: /legacy duplicate does not match/ },
+	])("checks the legacy duplicate's archive pin, bytes and mode ($listed, $value, $mode)", async ({
+		listed, value, mode, failure,
+	}) => {
+		const canonical = Buffer.from("content");
+		const packed = gzipSync(tarArchive(
+			tarEntry("package/./dist/index.js", Buffer.from(value), mode),
+			tarEntry("package/dist/index.js", canonical),
+		));
+		const pin = bundleSha256(packed);
+		await withArchive(packed, async (_fd, directory) => {
+			const plan = join(directory, "input.json");
+			await writeFile(plan, JSON.stringify({ bundleVersion: "0.0.1", abi: testBundle().manifest.abi, inputs: [
+				{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: pin },
+			] }), { mode: 0o600 });
+			// Substitute one allowlist slot in this process so a synthetic archive can exercise
+			// the digest-gated branch without vendoring either upstream tarball.
+			const hook = `
+				import { registerHooks } from "node:module";
+				import { pathToFileURL } from "node:url";
+				registerHooks({ load(url, context, nextLoad) {
+					const result = nextLoad(url, context);
+					if (url !== pathToFileURL(process.argv[1]).href) return result;
+					const source = Buffer.from(result.source).toString();
+					const reviewedPin = "7dd4a61668a9a4e8d4e903f1a254f94d53dafd3f316f2b9b597c5ad8c79cb57e";
+					if (source.split(reviewedPin).length !== 2) throw new Error("Expected one reviewed archive pin");
+					return { ...result, source: source.replace(reviewedPin, ${JSON.stringify(pin)}) };
+				} });
+			`;
+			const flags = listed ? ["--import", "data:text/javascript," + encodeURIComponent(hook)] : [];
+			const result = spawnSync(process.execPath, [...flags, composer, "inspect", "--input-plan", plan, "--inputs", directory],
+				{ encoding: "utf8", env: { LC_ALL: "C" } });
+			if (failure) {
+				expect(result.status, result.stderr).toBe(1);
+				expect(result.stderr).toMatch(failure);
+				expect(result.stdout).toBe("");
+			} else {
+				expect(result.status, result.stderr).toBe(0);
+				expect(result.stderr).toBe("");
+				expect(JSON.parse(result.stdout).inventory).toEqual([
+					expect.objectContaining({ path: "package/dist/index.js", mode: 0o644, sha256: bundleSha256(canonical) }),
+				]);
+			}
+		});
+	});
+
 	it("refuses concatenation and unsafe discarded entries without leaving eligible output", async () => {
 		const bytes = Buffer.from("synthetic");
 		const good = gzipSync(tarArchive(tarEntry("package/member", bytes)));
