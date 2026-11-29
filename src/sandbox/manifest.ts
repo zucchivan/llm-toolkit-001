@@ -229,10 +229,17 @@ export async function prepareLocalBundle(
 	const directory = await fs.mkdtemp(join(stageParent, "kit-bundle-stage-"));
 	try {
 		await fs.chmod(directory, 0o700);
+		const created = new Set<string>([directory]);
 		for (const { file, bytes: payload } of files) {
 			signal?.throwIfAborted();
 			const path = join(directory, file.path);
-			await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
+			const missing: string[] = [];
+			for (let parent = dirname(path); !created.has(parent); parent = dirname(parent)) missing.push(parent);
+			for (const parent of missing.reverse()) {
+				await fs.mkdir(parent, { mode: 0o700 });
+				await fs.chmod(parent, 0o700);
+				created.add(parent);
+			}
 			await writeBundleStageFile(path, payload, file.mode);
 		}
 		signal?.throwIfAborted();
