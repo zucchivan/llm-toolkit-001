@@ -84,7 +84,12 @@ Before setup approval, present:
 The offline composer inspects independently verified vendor inputs and
 projects a reviewed member map into a private tree. The same tooling can
 emit a deterministic schema-1 manifest and final ustar after independent
-release-record review. Write the archive outside the composed tree.
+release-record review. Write the archive outside the composed tree. Emission
+checks raw payload size, digest and member against the input plan. It stages
+the archive privately and publishes the completed file without replacement.
+SIGINT and SIGTERM during archive writing cancel emission and remove the
+private output. A hard process exit can leave private scratch files. Use the
+archive and manifest from a successful invocation.
 The native installer takes the successful preparation
 receipt and the independently reviewed selection. It verifies and copies the
 stage, publishes at a fresh version using Linux no-replace rename, and

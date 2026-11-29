@@ -782,12 +782,27 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 
 	it("emits identical archives that the existing intake accepts", async () => {
 		const { manifest, assets } = testBundle();
-		const packed = gzipSync(tarArchive(...assets.map(({ bytes }, index) => tarEntry(`package/file-${index}`, bytes))));
+		const launcher = manifest.files.at(-1)!;
+		const launcherBytes = assets.at(-1)!.bytes;
+		const packed = gzipSync(tarArchive(...assets.slice(0, -1).map(({ bytes }, index) => tarEntry(`package/file-${index}`, bytes))));
 		manifest.sources[0]!.sha256 = bundleSha256(packed);
+		manifest.sources.unshift({
+			...manifest.sources[0]!, id: "build-record", sha256: bundleSha256("signed build record"),
+			uri: "https://bundle.example.invalid/build.json",
+			evidence: { ...manifest.sources[0]!.evidence, method: "signed-build",
+				uri: "https://bundle.example.invalid/build.sig" },
+		});
+		launcher.source = "build-record";
 		await withArchive(packed, async (fd, directory) => {
 			const selection = { bundleVersion: manifest.bundleVersion, abi: manifest.abi,
-				inputs: [{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) }] };
-			const map = manifest.files.map((entry, index) => ({ ...entry, input: entry.source, member: `package/file-${index}` }));
+				inputs: [
+					{ id: "test-source", file: "bundle.tar", kind: "tar-gzip", size: packed.length, sha256: bundleSha256(packed) },
+					{ id: "raw-launcher", file: "launcher", kind: "raw", size: launcherBytes.length, sha256: launcher.sha256 },
+				] };
+			const map = manifest.files.map((entry, index) => entry === launcher
+				? { ...entry, input: "raw-launcher", member: "." }
+				: { ...entry, input: entry.source, member: `package/file-${index}` });
+			await writeFile(join(directory, "launcher"), launcherBytes, { mode: 0o600 });
 			await writeFile(join(directory, "input.json"), JSON.stringify(selection), { mode: 0o600 });
 			await writeFile(join(directory, "map.json"), JSON.stringify(map), { mode: 0o600 });
 			await writeFile(join(directory, "release.json"), JSON.stringify({
@@ -795,7 +810,9 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 			}), { mode: 0o600 });
 			const invoke = (args: string[], fault?: string) => {
 				const preload = fault ? ["--import", "data:text/javascript," + encodeURIComponent(fault)] : [];
-				return spawnSync(process.execPath, [...preload, composer, ...args], { encoding: "utf8", env: { LC_ALL: "C" } });
+				return spawnSync(process.execPath, [...preload, composer, ...args], {
+					encoding: "utf8", env: { LC_ALL: "C" }, timeout: 15_000,
+				});
 			};
 			const run = (...args: string[]) => {
 				const result = invoke(args);
@@ -811,14 +828,57 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 					"--member-map", join(directory, "map.json"), "--release-evidence", join(directory, "release.json"),
 					"--archive", output];
 				if (variant === "a") {
+					const before = (await stagingFs.readdir(directory)).sort();
 					const expectCleanRefusal = async (result: ReturnType<typeof invoke>, reason: RegExp, output: string) => {
 						expect(result.status).toBe(1);
 						expect(result.stderr).toMatch(reason);
 						await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
 						expect((await stagingFs.readdir(tree)).sort()).toEqual(["guest", "host"]);
+						expect((await stagingFs.readdir(directory)).sort()).toEqual(before);
 					};
 					const nestedArchive = join(tree, "guest", "bundle.tar");
 					await expectCleanRefusal(invoke(emit(nestedArchive)), /archive output must be outside/, nestedArchive);
+
+					const raw = selection.inputs[1]!;
+					for (const stale of [
+						{ ...raw, sha256: bundleSha256("another launcher") },
+						{ ...raw, size: raw.size + 1 },
+					]) {
+						await writeFile(join(directory, "input.json"), JSON.stringify({ ...selection, inputs: [selection.inputs[0], stale] }));
+						await expectCleanRefusal(invoke(emit(archive)), /raw projection does not match/, archive);
+					}
+					await writeFile(join(directory, "input.json"), JSON.stringify(selection));
+					await writeFile(join(directory, "map.json"), JSON.stringify([
+						...map.slice(0, -1), { ...map.at(-1), member: "different-member" },
+					]));
+					await expectCleanRefusal(invoke(emit(archive)), /raw projection does not match/, archive);
+					await writeFile(join(directory, "map.json"), JSON.stringify(map));
+
+					for (const signal of ["SIGINT", "SIGTERM"]) {
+						const interrupt = `
+							import fs from "node:fs/promises";
+							import { syncBuiltinESMExports } from "node:module";
+							const open = fs.open;
+							fs.open = async (...args) => {
+								const file = await open(...args);
+								if (!args[0].endsWith("/bundle.tar")) return file;
+								const write = file.write.bind(file);
+								file.write = async (...args) => {
+									const written = await write(...args);
+									if (written.bytesWritten !== 512) throw new Error("expected the first archive block");
+									await new Promise((resolve, reject) => {
+										const timeout = setTimeout(() => reject(new Error("signal was not delivered")), 1000);
+										process.once("${signal}", () => { clearTimeout(timeout); resolve(); });
+										process.kill(process.pid, "${signal}");
+									});
+									return written;
+								};
+								return file;
+							};
+							syncBuiltinESMExports();
+						`;
+						await expectCleanRefusal(invoke(emit(archive), interrupt), new RegExp("interrupted by " + signal), archive);
+					}
 
 					const partialWrite = `
 						import fs from "node:fs";
@@ -1176,7 +1236,7 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 
 	async function withPublisher(run: (fixture: {
 		parent: string; stage: string; selection: ReturnType<typeof archiveBundle>["selection"];
-		receipt: string; command: (args: string[], fault?: string) => ReturnType<typeof spawnSync<string>>;
+		receipt: string; command: (args: string[], fault?: string, env?: NodeJS.ProcessEnv) => ReturnType<typeof spawnSync<string>>;
 		argumentsFor: (command: string) => string[];
 	}) => Promise<void>) {
 		const parent = await mkdtemp("/tmp/kit-install-test-destination-");
@@ -1191,8 +1251,8 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 			];
 			await run({
 				parent, stage: result.directory, selection, receipt, argumentsFor,
-				command: (args, fault) => spawnSync(binary, args, {
-					encoding: "utf8", env: { LC_ALL: "C", ...(fault ? { KIT_INSTALL_TEST_STOP: fault } : {}) }, timeout: 15_000,
+				command: (args, fault, env) => spawnSync(binary, args, {
+					encoding: "utf8", env: { LC_ALL: "C", ...(fault ? { KIT_INSTALL_TEST_STOP: fault } : {}), ...env }, timeout: 15_000,
 				}),
 			});
 		} finally {
@@ -1288,6 +1348,29 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 			});
 		}, 30_000,
 	);
+
+	it("recovers the same published directory after a receipt write fails", async () => {
+		await withPublisher(async ({ parent, selection, argumentsFor, command }) => {
+			const version = join(parent, selection.bundleVersion);
+			const state = join(parent, ".install-" + selection.bundleVersion);
+			const failed = command(argumentsFor("publish"), undefined, { KIT_INSTALL_TEST_FAIL_RECEIPT_WRITE: "1" });
+			expect(failed.status).toBe(1);
+			expect(failed.stdout).toBe("");
+			expect(failed.stderr).toMatch(/write failed/);
+			const published = await lstat(version, { bigint: true });
+			const intent = await readFile(join(state, "attempt.json"), "utf8");
+			await expect(lstat(join(state, "receipt.json"))).rejects.toMatchObject({ code: "ENOENT" });
+
+			const recovered = command(argumentsFor("recover"));
+			expect(recovered.status).toBe(0);
+			expect(recovered.stderr).toBe("");
+			expect(recovered.stdout).toBe(intent);
+			expect(await readFile(join(state, "receipt.json"), "utf8")).toBe(intent);
+			expect(await lstat(version, { bigint: true })).toMatchObject({
+				dev: published.dev, ino: published.ino, birthtimeNs: published.birthtimeNs,
+			});
+		});
+	});
 
 	it("serializes competing publishers and returns one durable receipt", async () => {
 		await withPublisher(async ({ parent, selection, argumentsFor }) => {
