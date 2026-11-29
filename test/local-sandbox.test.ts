@@ -793,8 +793,12 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 			await writeFile(join(directory, "release.json"), JSON.stringify({
 				releaseSource: manifest.releaseSource, sources: manifest.sources,
 			}), { mode: 0o600 });
+			const invoke = (args: string[], fault?: string) => {
+				const preload = fault ? ["--import", "data:text/javascript," + encodeURIComponent(fault)] : [];
+				return spawnSync(process.execPath, [...preload, composer, ...args], { encoding: "utf8", env: { LC_ALL: "C" } });
+			};
 			const run = (...args: string[]) => {
-				const result = spawnSync(process.execPath, [composer, ...args], { encoding: "utf8", env: { LC_ALL: "C" } });
+				const result = invoke(args);
 				expect(result.stderr).toBe("");
 				expect(result.status).toBe(0);
 			};
@@ -803,11 +807,20 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 					join(directory, "map.json"), "--output", join(directory, variant));
 				const tree = join(directory, variant);
 				const archive = join(directory, `${variant}.tar`);
-				const emit = ["emit", "--input-plan", join(directory, "input.json"), "--tree", tree,
+				const emit = (output: string) => ["emit", "--input-plan", join(directory, "input.json"), "--tree", tree,
 					"--member-map", join(directory, "map.json"), "--release-evidence", join(directory, "release.json"),
-					"--archive", archive];
+					"--archive", output];
 				if (variant === "a") {
-					const fault = `
+					const expectCleanRefusal = async (result: ReturnType<typeof invoke>, reason: RegExp, output: string) => {
+						expect(result.status).toBe(1);
+						expect(result.stderr).toMatch(reason);
+						await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
+						expect((await stagingFs.readdir(tree)).sort()).toEqual(["guest", "host"]);
+					};
+					const nestedArchive = join(tree, "guest", "bundle.tar");
+					await expectCleanRefusal(invoke(emit(nestedArchive)), /archive output must be outside/, nestedArchive);
+
+					const partialWrite = `
 						import fs from "node:fs";
 						import { syncBuiltinESMExports } from "node:module";
 						const write = fs.writeFileSync;
@@ -818,14 +831,34 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 						};
 						syncBuiltinESMExports();
 					`;
-					const failed = spawnSync(process.execPath, ["--import", "data:text/javascript," +
-						encodeURIComponent(fault), composer, ...emit], { encoding: "utf8", env: { LC_ALL: "C" } });
-					expect(failed.status).toBe(1);
-					expect(failed.stderr).toMatch(/synthetic partial manifest write/);
-					await expect(lstat(archive)).rejects.toMatchObject({ code: "ENOENT" });
+					await expectCleanRefusal(invoke(emit(archive), partialWrite), /synthetic partial manifest write/, archive);
+
+					const scratchCleanup = `
+						import fs from "node:fs";
+						import { syncBuiltinESMExports } from "node:module";
+						const remove = fs.rmSync;
+						let failed = false;
+						fs.rmSync = (path, options) => {
+							if (!failed && path.includes("/.emit-")) {
+								failed = true;
+								throw new Error("synthetic scratch cleanup failure");
+							}
+							return remove(path, options);
+						};
+						syncBuiltinESMExports();
+					`;
+					await expectCleanRefusal(invoke(emit(archive), scratchCleanup), /synthetic scratch cleanup failure/, archive);
+
+					await writeFile(archive, "existing archive", { flag: "wx", mode: 0o600 });
+					const occupied = invoke(emit(archive));
+					expect(occupied.status).toBe(1);
+					expect(occupied.stderr).toMatch(/EEXIST/);
+					expect(await readFile(archive, "utf8")).toBe("existing archive");
 					expect((await stagingFs.readdir(tree)).sort()).toEqual(["guest", "host"]);
+					await rm(archive);
 				}
-				run(...emit);
+				run(...emit(archive));
+				expect((await lstat(join(tree, "manifest.json"))).nlink).toBe(1);
 			}
 			const first = await readFile(join(directory, "a.tar"));
 			expect(first).toEqual(await readFile(join(directory, "b.tar")));
