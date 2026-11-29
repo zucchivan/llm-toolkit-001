@@ -661,6 +661,9 @@ function emitRecord(fd: number, path: string, bytes: Buffer, mode: number) {
 }
 
 function emit(plan: InputPlan, spec: Projection[], tree: string, evidence: string, archive: string) {
+	const treePath = absolute(tree);
+	requireCondition(absolute(archive) !== treePath && !archive.startsWith(treePath + "/"),
+		"archive output must be outside the composed tree");
 	const release = object(readJson(evidence));
 	closed(release, ["releaseSource", "sources"]);
 	requireCondition(Array.isArray(release.sources), "invalid release source set");
@@ -687,24 +690,37 @@ function emit(plan: InputPlan, spec: Projection[], tree: string, evidence: strin
 			const location = fdChild(out, name);
 			const scratch = mkdtempSync(fdChild(fd, ".emit-"));
 			const temporaryManifest = scratch + "/manifest.json";
+			const manifestPath = fdChild(fd, "manifest.json");
+			let createdArchive: string | undefined;
+			let publishedManifest: string | undefined;
 			try {
 				writeFileSync(temporaryManifest, manifest, { flag: "wx", mode: 0o600 });
 				const target = openSync(location, "wx", 0o600);
+				createdArchive = location;
 				try {
-					try {
-						emitRecord(target, "manifest.json", manifest, 0o644);
-						for (const file of candidates) emitRecord(target, file.path, byPath.get(file.path)!, file.mode);
-						writeFully(target, Buffer.alloc(2 * block));
-					} finally {
-						closeSync(target);
-					}
-					linkSync(temporaryManifest, fdChild(fd, "manifest.json"));
-				} catch (error) {
-					rmSync(location, { force: true });
-					throw error;
+					emitRecord(target, "manifest.json", manifest, 0o644);
+					for (const file of candidates) emitRecord(target, file.path, byPath.get(file.path)!, file.mode);
+					writeFully(target, Buffer.alloc(2 * block));
+				} finally {
+					closeSync(target);
 				}
-			} finally {
+				linkSync(temporaryManifest, manifestPath);
+				publishedManifest = manifestPath;
 				rmSync(scratch, { recursive: true, force: true });
+			} catch (error) {
+				const failures = [error];
+				for (const path of [publishedManifest, createdArchive, scratch]) {
+					if (path === undefined) continue;
+					try {
+						rmSync(path, { recursive: path === scratch, force: true });
+					} catch (cleanupError) {
+						failures.push(cleanupError);
+					}
+				}
+				if (failures.length > 1) {
+					throw new AggregateError(failures, `could not roll back emission: ${failures.map(String).join(", ")}`);
+				}
+				throw error;
 			}
 		});
 	}));

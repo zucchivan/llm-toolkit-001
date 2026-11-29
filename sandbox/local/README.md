@@ -84,7 +84,8 @@ Before setup approval, present:
 The offline composer inspects independently verified vendor inputs and
 projects a reviewed member map into a private tree. The same tooling can
 emit a deterministic schema-1 manifest and final ustar after independent
-release-record review. The native installer takes the successful preparation
+release-record review. Write the archive outside the composed tree.
+The native installer takes the successful preparation
 receipt and the independently reviewed selection. It verifies and copies the
 stage, publishes at a fresh version using Linux no-replace rename, and
 recovers only against the recorded directory identity and inventory.
