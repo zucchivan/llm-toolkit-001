@@ -4,6 +4,7 @@ import {
 	closeSync, constants, fchmodSync, fstatSync, linkSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync,
 	rmSync, writeFileSync, writeSync,
 } from "node:fs";
+import { open as openAsync, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, posix, resolve } from "node:path";
 import { constants as zlibConstants, crc32, inflateRawSync, zstdDecompressSync } from "node:zlib";
 import { validateLocalBundle, validateLocalBundleInventory } from "../../src/sandbox/manifest.ts";
@@ -82,22 +83,33 @@ function inDirectory<T>(path: string, run: (fd: number) => T): T {
 	finally { closeSync(fd); }
 }
 
-function inAbsoluteParent<T>(path: string, run: (fd: number, name: string) => T): T {
+function openAbsoluteParent(path: string): { fd: number; name: string } {
 	const parts = absolute(path).split("/").slice(1);
 	const leaf = parts.pop();
 	requireCondition(leaf, "expected absolute file or directory");
-	function walk(fd: number, depth: number): T {
-		const part = parts[depth];
-		if (part === undefined) return run(fd, leaf!);
-		return inDirectory(fdChild(fd, part), (child) => {
-			const st = fstatSync(child);
+	let fd = openSync("/", directoryFlags);
+	try {
+		for (const [depth, part] of parts.entries()) {
+			const child = openSync(fdChild(fd, part), directoryFlags);
+			const previous = fd;
+			fd = child;
+			closeSync(previous);
+			const st = fstatSync(fd);
 			const stickyTmp = depth === 0 && part === "tmp" && st.uid === 0 && (st.mode & 0o1000) !== 0;
 			requireCondition((st.uid === 0 || st.uid === process.getuid?.()) &&
 				(stickyTmp || !(st.mode & 0o022)), "unsafe setup path ancestry");
-			return walk(child, depth + 1);
-		});
+		}
+		return { fd, name: leaf };
+	} catch (error) {
+		closeSync(fd);
+		throw error;
 	}
-	return inDirectory("/", (fd) => walk(fd, 0));
+}
+
+function inAbsoluteParent<T>(path: string, run: (fd: number, name: string) => T): T {
+	const { fd, name } = openAbsoluteParent(path);
+	try { return run(fd, name); }
+	finally { closeSync(fd); }
 }
 
 function readJson(path: string, cap = 4 * MiB): unknown {
@@ -162,6 +174,10 @@ function mapFiles(path: string, plan: InputPlan, bundle: boolean): Projection[] 
 			typeof member === "string" && member.length <= 4096 &&
 			(resolvedMember === undefined || (typeof resolvedMember === "string" && resolvedMember.length <= 4096)),
 			"invalid member projection");
+		if (from.kind === "raw") {
+			requireCondition(member === "." && (resolvedMember ?? member) === "." &&
+				size === from.size && digest === from.sha256, "raw projection does not match the input plan");
+		}
 		bundlePath(path, bundle);
 		total += size;
 		requireCondition(total <= bundleLimit, "projection exceeds aggregate byte cap");
@@ -638,7 +654,16 @@ function writeFully(fd: number, bytes: Buffer) {
 	}
 }
 
-function emitRecord(fd: number, path: string, bytes: Buffer, mode: number) {
+async function writeArchiveBytes(file: FileHandle, bytes: Buffer, signal: AbortSignal) {
+	for (let offset = 0; offset < bytes.length;) {
+		signal.throwIfAborted();
+		const { bytesWritten } = await file.write(bytes, offset, Math.min(MiB, bytes.length - offset));
+		requireCondition(bytesWritten > 0, "short archive write");
+		offset += bytesWritten;
+	}
+}
+
+async function emitRecord(file: FileHandle, path: string, bytes: Buffer, mode: number, signal: AbortSignal) {
 	const header = Buffer.alloc(block);
 	const [prefix, leaf] = splitUstarName(path);
 	const put = (text: string, offset: number) => { header.write(text, offset, "ascii"); };
@@ -655,12 +680,12 @@ function emitRecord(fd: number, path: string, bytes: Buffer, mode: number) {
 	put("ustar\0" + "00", 257);
 	header.fill(32, 148, 156);
 	put(header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0") + "\0 ", 148);
-	writeFully(fd, header);
-	writeFully(fd, bytes);
-	writeFully(fd, Buffer.alloc((block - bytes.length % block) % block));
+	await writeArchiveBytes(file, header, signal);
+	await writeArchiveBytes(file, bytes, signal);
+	await writeArchiveBytes(file, Buffer.alloc((block - bytes.length % block) % block), signal);
 }
 
-function emit(plan: InputPlan, spec: Projection[], tree: string, evidence: string, archive: string) {
+async function emit(plan: InputPlan, spec: Projection[], tree: string, evidence: string, archive: string) {
 	const treePath = absolute(tree);
 	requireCondition(absolute(archive) !== treePath && !archive.startsWith(treePath + "/"),
 		"archive output must be outside the composed tree");
@@ -682,48 +707,79 @@ function emit(plan: InputPlan, spec: Projection[], tree: string, evidence: strin
 		abi: plan.abi, bundleVersion: plan.bundleVersion, files: candidates, platform: "linux-x64",
 		releaseSource: release.releaseSource, schemaVersion: 1, sources,
 	});
-	inAbsoluteParent(tree, (parent, leaf) => inDirectory(fdChild(parent, leaf), (fd) => {
-		const { files } = measureTree(fd, false);
-		validateLocalBundle(manifest, files, { bundleVersion: plan.bundleVersion, manifestSha256: sha256(manifest) });
-		const byPath = new Map(files.map((file) => [file.path, file.bytes]));
-		inAbsoluteParent(archive, (out, name) => {
-			const location = fdChild(out, name);
-			const scratch = mkdtempSync(fdChild(fd, ".emit-"));
-			const temporaryManifest = scratch + "/manifest.json";
-			const manifestPath = fdChild(fd, "manifest.json");
-			let createdArchive: string | undefined;
-			let publishedManifest: string | undefined;
+	const cancel = new AbortController();
+	const interrupt = (signal: NodeJS.Signals) => cancel.abort(new Error("archive emission interrupted by " + signal));
+	process.on("SIGINT", interrupt);
+	process.on("SIGTERM", interrupt);
+	try {
+		const fd = inAbsoluteParent(tree, (parent, leaf) => openSync(fdChild(parent, leaf), directoryFlags));
+		try {
+			const { files } = measureTree(fd, false);
+			validateLocalBundle(manifest, files, { bundleVersion: plan.bundleVersion, manifestSha256: sha256(manifest) });
+			const byPath = new Map(files.map((file) => [file.path, file.bytes]));
+			const { fd: out, name } = openAbsoluteParent(archive);
 			try {
-				writeFileSync(temporaryManifest, manifest, { flag: "wx", mode: 0o600 });
-				const target = openSync(location, "wx", 0o600);
-				createdArchive = location;
-				try {
-					emitRecord(target, "manifest.json", manifest, 0o644);
-					for (const file of candidates) emitRecord(target, file.path, byPath.get(file.path)!, file.mode);
-					writeFully(target, Buffer.alloc(2 * block));
-				} finally {
-					closeSync(target);
-				}
-				linkSync(temporaryManifest, manifestPath);
-				publishedManifest = manifestPath;
-				rmSync(scratch, { recursive: true, force: true });
-			} catch (error) {
-				const failures = [error];
-				for (const path of [publishedManifest, createdArchive, scratch]) {
-					if (path === undefined) continue;
-					try {
-						rmSync(path, { recursive: path === scratch, force: true });
-					} catch (cleanupError) {
-						failures.push(cleanupError);
-					}
-				}
-				if (failures.length > 1) {
-					throw new AggregateError(failures, `could not roll back emission: ${failures.map(String).join(", ")}`);
-				}
-				throw error;
+				await publishEmission(fd, out, name, manifest, candidates, byPath, cancel.signal);
+			} finally {
+				closeSync(out);
 			}
-		});
-	}));
+		} finally {
+			closeSync(fd);
+		}
+	} finally {
+		process.off("SIGINT", interrupt);
+		process.off("SIGTERM", interrupt);
+	}
+}
+
+async function publishEmission(
+	tree: number, out: number, name: string, manifest: Buffer, candidates: FileRecord[],
+	byPath: Map<string, Buffer>, signal: AbortSignal,
+) {
+	const scratch = mkdtempSync(fdChild(out, ".emit-"));
+	const archivePath = fdChild(out, name);
+	const manifestPath = fdChild(tree, "manifest.json");
+	const temporaryArchive = scratch + "/bundle.tar";
+	let manifestScratch: string | undefined;
+	let publishedArchive = false;
+	let publishedManifest = false;
+	try {
+		const target = await openAsync(temporaryArchive, "wx", 0o600);
+		try {
+			await emitRecord(target, "manifest.json", manifest, 0o644, signal);
+			for (const file of candidates) await emitRecord(target, file.path, byPath.get(file.path)!, file.mode, signal);
+			await writeArchiveBytes(target, Buffer.alloc(2 * block), signal);
+		} finally {
+			await target.close();
+		}
+		signal.throwIfAborted();
+
+		manifestScratch = mkdtempSync(fdChild(tree, ".emit-"));
+		const temporaryManifest = manifestScratch + "/manifest.json";
+		writeFileSync(temporaryManifest, manifest, { flag: "wx", mode: 0o600 });
+		linkSync(temporaryArchive, archivePath);
+		publishedArchive = true;
+		linkSync(temporaryManifest, manifestPath);
+		publishedManifest = true;
+		rmSync(manifestScratch, { recursive: true, force: true });
+		rmSync(scratch, { recursive: true, force: true });
+	} catch (error) {
+		const failures = [error];
+		const paths = [publishedManifest ? manifestPath : undefined, publishedArchive ? archivePath : undefined,
+			manifestScratch, scratch];
+		for (const path of paths) {
+			if (path === undefined) continue;
+			try {
+				rmSync(path, { recursive: path === scratch || path === manifestScratch, force: true });
+			} catch (cleanupError) {
+				failures.push(cleanupError);
+			}
+		}
+		if (failures.length > 1) {
+			throw new AggregateError(failures, `could not roll back emission: ${failures.map(String).join(", ")}`);
+		}
+		throw error;
+	}
 }
 
 function argumentsFor(values: string[], keys: string[]) {
@@ -734,7 +790,7 @@ function argumentsFor(values: string[], keys: string[]) {
 	});
 }
 
-function main([command, ...values]: string[]) {
+async function main([command, ...values]: string[]) {
 	requireCondition(process.platform === "linux" && process.getuid?.() !== 0, "requires unprivileged Linux");
 	process.umask(0o077);
 	if (command === "verify-tree-fd") {
@@ -762,13 +818,13 @@ function main([command, ...values]: string[]) {
 		const [planPath, tree, memberMap, evidence, archive] =
 			argumentsFor(values, ["input-plan", "tree", "member-map", "release-evidence", "archive"]) as [string, string, string, string, string];
 		const plan = inputPlan(planPath);
-		emit(plan, mapFiles(memberMap, plan, true), tree, evidence, archive);
+		await emit(plan, mapFiles(memberMap, plan, true), tree, evidence, archive);
 	} else {
 		throw new Error("expected inspect, project, compose, emit or verify-tree-fd");
 	}
 }
 
-try { main(process.argv.slice(2)); }
+try { await main(process.argv.slice(2)); }
 catch (error) {
 	process.stderr.write(`toolchain composition refused: ${(error as Error).message}\n`);
 	process.exitCode = 1;

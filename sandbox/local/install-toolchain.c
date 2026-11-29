@@ -404,6 +404,13 @@ static void persist_record(int state, const char *name, const char *contents)
 	random_name(".record-", private_name);
 	int fd = openat(state, private_name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
 	require(fd >= 0, "cannot create private transaction record");
+#ifdef KIT_INSTALL_TEST_FAULTS
+	if (!strcmp(name, "receipt.json") && getenv("KIT_INSTALL_TEST_FAIL_RECEIPT_WRITE")) {
+		int full = open("/dev/full", O_WRONLY | O_CLOEXEC);
+		require(full >= 0 && dup2(full, fd) == fd, "cannot inject receipt write failure");
+		close(full);
+	}
+#endif
 	write_all(fd, contents, strlen(contents));
 	sync_fd(fd);
 	require(close(fd) == 0, "cannot close transaction record");
