@@ -26,3 +26,13 @@ for a fresh session. See [the skill](.agents/skills/next-prompt/SKILL.md).
   explicitly requires it; UI dependencies live in `ui/package.json`.
 - For UI work, read `ui/PRD.md` before planning, and update `ui/CHANGELOG.md`
   for shipped milestones.
+
+## Storage awareness
+
+- Treat disk space as limited. Before creating large temporary datasets,
+  repeated runtime copies, or build artifacts, check whether existing data can
+  be reused and avoid unnecessary duplicates.
+- Keep generated files in clearly named, project-scoped temporary locations
+  when practical.
+- Do not delete, prune, or overwrite existing files unless the user explicitly
+  asks.
