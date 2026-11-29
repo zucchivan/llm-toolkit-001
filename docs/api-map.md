@@ -914,9 +914,14 @@ must additionally bind installed artifact bytes before project execution.
 The standalone `sandbox/local/launcher/` crate implements clone3 placement into
 the exact cgroup. S2 verified the argv/FD/status contract and fencing with
 synthetic Linux probes. `build-launcher.sh` uses pinned Rust/Cargo and locked
-offline inputs, separate from npm. S3 starts with the versioned bundle format
-and offline validator, anchored by `manifestSha256`. Bundle enrollment stays
-subject to D1 review of exact inputs, commands, paths and profile edits.
+offline inputs, separate from npm. S3 adds `validateLocalBundle` for offline
+validation against a reviewed `manifestSha256`. `prepareLocalBundle` stages
+materialized assets, and `prepareLocalBundleArchive` stages an already-open
+restricted ustar archive. `provision-toolchain.sh` exposes the archive path
+through standard input. The offline composer projects reviewed vendor inputs
+and emits the canonical bundle. The native installer publishes a fresh version
+and recovers its receipt. Live installation and enrollment remain subject to
+D1 review of exact inputs, commands, paths and profile edits.
 
 The selected P03 result seam is immutable Git objects plus the existing private
 `refs/kit/<planRevision>/tasks/<taskId>/leases/<leaseId>/candidate` create-only CAS,

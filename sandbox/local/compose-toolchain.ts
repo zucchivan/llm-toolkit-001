@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-	closeSync, constants, fchmodSync, fstatSync, mkdirSync, openSync, opendirSync, readSync,
+	closeSync, constants, fchmodSync, fstatSync, linkSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync,
 	rmSync, writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, isAbsolute, posix, resolve } from "node:path";
@@ -368,6 +368,12 @@ function tar(bytes: Buffer, chargeMember?: () => void, allowLegacyDuplicate = fa
 					duplicate.mode === canonical.mode && duplicate.bytes.equals(canonical.bytes),
 					"legacy duplicate does not match canonical member");
 			}
+			for (const path of members.keys()) {
+				for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+					const ancestor = members.get(path.slice(0, slash));
+					requireCondition(!ancestor || ancestor.type === "directory", "vendor tar member has a non-directory ancestor");
+				}
+			}
 			return members;
 		}
 		requireCondition(++count <= 32768, "tar exceeds member-count cap");
@@ -566,7 +572,6 @@ function measureTree(fd: number, hasManifest: boolean): { files: Asset[]; manife
 		const handle = opendirSync(`/proc/self/fd/${directory}`);
 		try {
 			for (let child = handle.readSync(); child; child = handle.readSync()) {
-				requireCondition(++entries <= 65536, "tree exceeds path cap");
 				const path = prefix + child.name;
 				const named = fdChild(directory, child.name);
 				if (hasManifest && path === "manifest.json") {
@@ -575,6 +580,7 @@ function measureTree(fd: number, hasManifest: boolean): { files: Asset[]; manife
 					manifest = checked.bytes;
 					continue;
 				}
+				requireCondition(++entries <= 65536, "tree exceeds path cap");
 				bundlePath(path, !child.isDirectory() || prefix !== "");
 				if (child.isDirectory()) {
 					inDirectory(named, (sub) => {
@@ -679,17 +685,26 @@ function emit(plan: InputPlan, spec: Projection[], tree: string, evidence: strin
 		const byPath = new Map(files.map((file) => [file.path, file.bytes]));
 		inAbsoluteParent(archive, (out, name) => {
 			const location = fdChild(out, name);
-			const target = openSync(location, "wx", 0o600);
+			const scratch = mkdtempSync(fdChild(fd, ".emit-"));
+			const temporaryManifest = scratch + "/manifest.json";
 			try {
-				emitRecord(target, "manifest.json", manifest, 0o644);
-				for (const file of candidates) emitRecord(target, file.path, byPath.get(file.path)!, file.mode);
-				writeFully(target, Buffer.alloc(2 * block));
-				writeFileSync(fdChild(fd, "manifest.json"), manifest, { flag: "wx", mode: 0o600 });
-			} catch (error) {
-				rmSync(location, { force: true });
-				throw error;
+				writeFileSync(temporaryManifest, manifest, { flag: "wx", mode: 0o600 });
+				const target = openSync(location, "wx", 0o600);
+				try {
+					try {
+						emitRecord(target, "manifest.json", manifest, 0o644);
+						for (const file of candidates) emitRecord(target, file.path, byPath.get(file.path)!, file.mode);
+						writeFully(target, Buffer.alloc(2 * block));
+					} finally {
+						closeSync(target);
+					}
+					linkSync(temporaryManifest, fdChild(fd, "manifest.json"));
+				} catch (error) {
+					rmSync(location, { force: true });
+					throw error;
+				}
 			} finally {
-				closeSync(target);
+				rmSync(scratch, { recursive: true, force: true });
 			}
 		});
 	}));

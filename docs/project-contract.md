@@ -542,8 +542,9 @@ P04/P05 cutover remains separately gated on real conformance and packet review.
   together. No operator-checkout mutation or change of engine delivery ownership.
 
 S2 adds the standalone pinned build and verifies the launcher with synthetic
-probes on a Linux development host. The release bundle, installer and
-enrollment are pending. The launcher has no production caller and P03
+probes on a Linux development host. S3 provides offline composition, archive
+intake and a native installer with receipt recovery. Release evidence, live
+installation, enrollment and fixture verification are pending. The launcher has no production caller and P03
 certification remains open. See [local setup and launcher ABI](../sandbox/local/README.md).
 
 ## Upgrade & migration notes

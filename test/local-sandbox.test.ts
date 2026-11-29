@@ -513,7 +513,7 @@ describe("local bundle materialized bytes", () => {
 });
 
 describe("offline local bundle preparation", () => {
-	it("retains the exact selected manifest and payload bytes in a private stage", async () => {
+	it.skipIf(process.platform !== "linux")("retains the exact selected manifest and payload bytes in a private stage", async () => {
 		const { manifest, assets } = testBundle();
 		const bytes = bundleBytes(manifest);
 		const selection = { bundleVersion: manifest.bundleVersion, manifestSha256: bundleSha256(bytes) };
@@ -545,7 +545,26 @@ describe("offline local bundle preparation", () => {
 		}
 	});
 
-	it("keeps independently selected versions side by side", async () => {
+	it.skipIf(process.platform !== "linux")("keeps staged directories private and readable under a restrictive umask", async () => {
+		const { manifest, assets } = testBundle();
+		const bytes = bundleBytes(manifest);
+		const previous = process.umask(0o400);
+		let directory: string | undefined;
+		try {
+			const stage = await prepareLocalBundle(bytes, assets, {
+				bundleVersion: manifest.bundleVersion, manifestSha256: bundleSha256(bytes),
+			});
+			directory = stage.directory;
+			for (const path of ["guest", "guest/opt", "guest/opt/helper", "host"]) {
+				expect((await lstat(join(directory, path))).mode & 0o7777).toBe(0o700);
+			}
+		} finally {
+			process.umask(previous);
+			if (directory) await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(process.platform !== "linux")("keeps independently selected versions side by side", async () => {
 		const { manifest, assets } = testBundle();
 		const firstBytes = bundleBytes(manifest);
 		const secondVersion = "0.0.2";
@@ -621,7 +640,7 @@ describe("offline local bundle preparation", () => {
 		}
 	});
 
-	it.each(["guest/bin/sh", "manifest.json"])("discards staging when interrupted while opening %s", async (interruptedPath) => {
+	it.skipIf(process.platform !== "linux").each(["guest/bin/sh", "manifest.json"])("discards staging when interrupted while opening %s", async (interruptedPath) => {
 		const { manifest, assets } = testBundle();
 		const bytes = bundleBytes(manifest);
 		const selection = { bundleVersion: manifest.bundleVersion, manifestSha256: bundleSha256(bytes) };
@@ -782,9 +801,31 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 			for (const variant of ["a", "b"]) {
 				run("compose", "--input-plan", join(directory, "input.json"), "--inputs", directory, "--member-map",
 					join(directory, "map.json"), "--output", join(directory, variant));
-				run("emit", "--input-plan", join(directory, "input.json"), "--tree", join(directory, variant),
+				const tree = join(directory, variant);
+				const archive = join(directory, `${variant}.tar`);
+				const emit = ["emit", "--input-plan", join(directory, "input.json"), "--tree", tree,
 					"--member-map", join(directory, "map.json"), "--release-evidence", join(directory, "release.json"),
-					"--archive", join(directory, `${variant}.tar`));
+					"--archive", archive];
+				if (variant === "a") {
+					const fault = `
+						import fs from "node:fs";
+						import { syncBuiltinESMExports } from "node:module";
+						const write = fs.writeFileSync;
+						fs.writeFileSync = (path, bytes, options) => {
+							if (!path.endsWith("/manifest.json")) return write(path, bytes, options);
+							write(path, bytes.subarray(0, 12), options);
+							throw new Error("synthetic partial manifest write");
+						};
+						syncBuiltinESMExports();
+					`;
+					const failed = spawnSync(process.execPath, ["--import", "data:text/javascript," +
+						encodeURIComponent(fault), composer, ...emit], { encoding: "utf8", env: { LC_ALL: "C" } });
+					expect(failed.status).toBe(1);
+					expect(failed.stderr).toMatch(/synthetic partial manifest write/);
+					await expect(lstat(archive)).rejects.toMatchObject({ code: "ENOENT" });
+					expect((await stagingFs.readdir(tree)).sort()).toEqual(["guest", "host"]);
+				}
+				run(...emit);
 			}
 			const first = await readFile(join(directory, "a.tar"));
 			expect(first).toEqual(await readFile(join(directory, "b.tar")));
@@ -926,6 +967,8 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 			Buffer.concat([good, good]),
 			gzipSync(tarArchive(tarEntry("package/member", bytes), tarEntry("../escape", bytes))),
 			gzipSync(tarArchive(tarEntry("package/member", bytes), tarEntry("package/member", bytes))),
+			gzipSync(tarArchive(tarEntry("package/member", bytes), tarEntry("package/member/child", bytes))),
+			gzipSync(tarArchive(tarEntry("package/member/child", bytes), tarEntry("package/member", bytes))),
 		];
 		for (const packed of cases) {
 			await withArchive(packed, async (_fd, directory) => {
@@ -940,7 +983,7 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 				const result = spawnSync(process.execPath, [composer, "project", "--input-plan", plan, "--inputs", directory,
 					"--member-map", map, "--output", output], { encoding: "utf8", env: { LC_ALL: "C" } });
 				expect(result.status).toBe(1);
-				expect(result.stderr).toMatch(/extra compressed streams|unsafe vendor path|duplicate vendor tar member/);
+				expect(result.stderr).toMatch(/extra compressed streams|unsafe vendor path|duplicate vendor tar member|non-directory ancestor/);
 				await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
 				await expect(lstat(join(directory, "escape"))).rejects.toMatchObject({ code: "ENOENT" });
 			});
@@ -1470,7 +1513,7 @@ describe("offline local bundle archive", () => {
 		});
 	});
 
-	it("discards a partially written stage when preparation is interrupted after intake", async () => {
+	it.skipIf(process.platform !== "linux")("discards a partially written stage when preparation is interrupted after intake", async () => {
 		const { manifestEntry, payloads, selection, assets } = archiveBundle();
 		await withArchive(tarArchive(manifestEntry, ...payloads), async (fd, directory) => {
 			const cancel = new AbortController();
@@ -1497,7 +1540,7 @@ describe("offline local bundle archive", () => {
 		});
 	});
 
-	it("stages the exact reviewed selection and bytes through the preparation script", async () => {
+	it.skipIf(process.platform !== "linux")("stages the exact reviewed selection and bytes through the preparation script", async () => {
 		const { manifest, assets } = testBundle();
 		const rootfsPath = "guest/etc/" + "a".repeat(100) + "/" + "b".repeat(100);
 		const selectedManifest = {
