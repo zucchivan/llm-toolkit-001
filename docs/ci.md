@@ -1,9 +1,32 @@
 # Continuous integration
 
-Open a pull request against `main` for routine changes. GitHub Actions tests the
-proposed merge, reruns when you push a revision, and cancels superseded runs.
-It also checks pushes to `main` and supports manual runs from the Actions tab.
-Every PR gets the same check, including documentation and dependency changes.
+Run the relevant local checks before reporting a change ready. Open or update a
+pull request when the task authorizes GitHub delivery.
+
+## Local verification
+
+Run the relevant checks from the repository root with Node 24.
+
+```bash
+npm ci
+npm --prefix ui ci
+npm run typecheck
+npm run build
+npm test
+npm --prefix ui run typecheck
+npm --prefix ui run check
+npm --prefix ui run build
+npm --prefix ui test
+npm --prefix ui run test:e2e
+(cd sandbox/local/launcher && RUSTUP_AUTO_INSTALL=1 cargo test --locked)
+```
+
+## GitHub Actions
+
+GitHub Actions tests the proposed merge for pull requests to `main`, reruns
+when the PR branch changes, and cancels superseded runs. It also checks pushes
+to `main` and supports manual runs from the Actions tab. Every PR gets the same
+check, including documentation and dependency changes.
 
 `CI checks` runs on a standard Ubuntu 24.04 runner with Node 24. It checks the
 PR diff for whitespace errors, installs both npm lockfiles, typechecks and
@@ -40,21 +63,3 @@ For initial setup, let the workflow pass on a PR before adding the required
 check. If another PR lands first, update your branch and wait for the new run.
 Keep the ruleset's required check name in sync if you rename the job.
 [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
-
-## Reproduce a failed check
-
-Run the commands for the failing step from the repository root with Node 24.
-
-```bash
-npm ci
-npm --prefix ui ci
-npm run typecheck
-npm run build
-npm test
-npm --prefix ui run typecheck
-npm --prefix ui run check
-npm --prefix ui run build
-npm --prefix ui test
-npm --prefix ui run test:e2e
-(cd sandbox/local/launcher && RUSTUP_AUTO_INSTALL=1 cargo test --locked)
-```

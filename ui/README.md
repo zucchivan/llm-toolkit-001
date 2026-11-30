@@ -453,9 +453,10 @@ ui/
   test/                        # vitest server contract + auth + sse + actions/jobs + components + e2e
 ```
 
-GitHub Actions runs the UI typecheck, Svelte diagnostics, production build,
-default test suite, and scripted-provider end-to-end tests on Node 24.
-[CI and local verification commands](../docs/ci.md)
+Verify UI changes locally with the relevant checks before publishing. For a
+full pass on Node 24, run the UI typecheck, Svelte diagnostics, production
+build, default tests, and scripted-provider end-to-end tests. GitHub Actions
+runs the same suite on pull requests to `main`. [Local verification commands](../docs/ci.md#local-verification)
 
 Node ≥ 22.19 (same as the kit). Everything is single-user — loopback by
 default, opt-in LAN/Tailscale bind (same token model, no TLS — Tailscale's

@@ -18,6 +18,8 @@ for a fresh session. See [the skill](.agents/skills/next-prompt/SKILL.md).
 ## Working defaults
 
 - Do not commit unless the task asks for it.
+- Run the relevant checks locally before reporting a change ready. Open or
+  update a pull request only when the task authorizes GitHub delivery.
 - Do not revert uncommitted changes you did not create; inspect `git status`
   first and build on top.
 - Keep the CLI as the engine/automation interface; the UI invokes it, never
