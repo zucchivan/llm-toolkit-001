@@ -4,6 +4,13 @@ Manual semver discipline: keep `package.json` version and the newest section
 in sync. The UI follows `ui/PRD.md` milestones; the kit's seam it consumes is
 `ui/PRD.md` Appendix A.
 
+## Unreleased — continuous integration
+
+- Run the UI's typecheck, Svelte diagnostics, production build, and both test
+  suites in GitHub Actions.
+- Keep the shared receipt labels browser-safe so the production client builds
+  without loading the CLI's SQLite implementation.
+
 ## Unreleased — M1-P01 packet-close follow-up
 
 - Detached jobs bind the full launch through host-supplied arguments before

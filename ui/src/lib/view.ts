@@ -6,15 +6,13 @@
 import type { ReadoutSnapshot, JobsPayload, RoleModelInfo } from "./api.ts";
 import type { JobRecord } from "../../server/jobs.ts";
 import type { KitReadout, KitTaskView, KitUsage, HealthCheck, ConvSummary, ConvEntryView, DeliveryRow, DeliveryView } from "../../../src/engine/inspector.ts";
-import { receiptLabels } from "../../../src/engine/inspector.ts";
-
-// P15: the four receipt-derived labels are THE CORE's derivation
-// (inspector.ts) — re-exported so components and the CLI views render the
-// same words from one source.
-export { receiptLabels, receiptLabelsLine } from "../../../src/engine/inspector.ts";
-export type { ReceiptLabels } from "../../../src/engine/inspector.ts";
+import { receiptLabels } from "../../../src/engine/receipt-labels.ts";
 import type { RouterTask, WaveRow } from "../../../src/engine/infos.ts";
 import type { RoleName } from "../../../src/config.ts";
+
+// P15: the UI and CLI render receipt labels from the same pure derivation.
+export { receiptLabels, receiptLabelsLine } from "../../../src/engine/receipt-labels.ts";
+export type { ReceiptLabels } from "../../../src/engine/receipt-labels.ts";
 
 // ---------------------------------------------------------------------------
 // Model readiness (§7.2 friendliness): a plan/run/verify only makes sense

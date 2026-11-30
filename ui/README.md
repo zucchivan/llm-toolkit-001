@@ -453,11 +453,9 @@ ui/
   test/                        # vitest server contract + auth + sse + actions/jobs + components + e2e
 ```
 
-No hosted CI (the M3 workflow was removed at the ship owner's word): the
-suites run by hand — the kit's engine suite (root `npm test` + `npm run
-build`) and the ui sub-product (`test`, `typecheck`, `svelte-check` via
-`check`, `build`, and the faux e2e, which builds the kit first because it
-spawns the real `dist/cli.js`). Node 22 — both packages require ≥ 22.19.
+GitHub Actions runs the UI typecheck, Svelte diagnostics, production build,
+default test suite, and scripted-provider end-to-end tests on Node 24.
+[CI and local verification commands](../docs/ci.md)
 
 Node ≥ 22.19 (same as the kit). Everything is single-user — loopback by
 default, opt-in LAN/Tailscale bind (same token model, no TLS — Tailscale's
