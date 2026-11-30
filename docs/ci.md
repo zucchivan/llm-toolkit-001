@@ -59,7 +59,5 @@ named **Protect main** with these settings.
 | Require status checks to pass | `CI checks`, with GitHub Actions as the source |
 | Require branches to be up to date before merging | On |
 
-For initial setup, let the workflow pass on a PR before adding the required
-check. If another PR lands first, update your branch and wait for the new run.
 Keep the ruleset's required check name in sync if you rename the job.
 [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
