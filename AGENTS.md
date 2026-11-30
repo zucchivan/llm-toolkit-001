@@ -17,7 +17,10 @@ for a fresh session. See [the skill](.agents/skills/next-prompt/SKILL.md).
 
 ## Working defaults
 
-- Do not commit unless the task asks for it.
+- Commit small, coherent changes locally as you finish them when you are
+  confident in the change and the relevant checks pass. Keep unrelated edits
+  out of each commit.
+- Push only when the user explicitly asks you to push.
 - Run the relevant checks locally before reporting a change ready. Open or
   update a pull request only when the task authorizes GitHub delivery.
 - Do not revert uncommitted changes you did not create; inspect `git status`
