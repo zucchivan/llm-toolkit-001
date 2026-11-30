@@ -90,12 +90,6 @@ the archive privately and publishes the completed file without replacement.
 SIGINT and SIGTERM during archive writing cancel emission and remove the
 private output. A hard process exit can leave private scratch files. Use the
 archive and manifest from a successful invocation.
-The native installer takes the successful preparation
-receipt and the independently reviewed selection. It verifies and copies the
-stage, publishes at a fresh version using Linux no-replace rename, and
-recovers only against the recorded directory identity and inventory.
-Establish writer exclusion for the private install parent and transaction
-state before invoking installation or recovery.
 
 D1 first-phase verification used two private compositions and independent
 measurement. Both trees matched their approved maps and produced identical
@@ -105,6 +99,105 @@ snapshot pin. The pinned execution ended at the private inventory boundary.
 Final signing and release evidence, manifest and archive emission, live
 installation, qualification and enrollment require their separate approvals.
 See the [S3 acceptance evidence](../../docs/engineering-plan/evidence/M1-P03.md#s3-offline-bundle-tooling-acceptance).
+
+### Build and exercise the offline installer
+
+Run from a trusted kit checkout on unprivileged Linux x86_64. Use reviewed
+local GCC 11, linker and OpenSSL development inputs, the checkout's locked
+esbuild, and an absolute path in `trusted_node` to the reviewed host Node
+executable. The example uses the same compiler paths as the native tests.
+Use a filesystem that supports `renameat2(RENAME_NOREPLACE)`, directory
+`fsync` and `statx` creation time. Use canonical absolute paths without
+symlink components for the install parent, preparation receipt and tool
+arguments. The installer accepts path components made from ASCII letters,
+digits and `._+@-`. Ancestors must be owned by root or the operator and
+closed to group and other writers, with an exception for root-owned sticky
+`/tmp`. Node must be a single-link executable file under that ancestry.
+
+Build in a fresh private directory outside the checkout. Bundle the verifier
+into one ESM file so its imports are limited to Node built-ins. The installer
+checks the supplied verifier digest and seals those bytes before execution.
+
+```bash
+set -euo pipefail
+set -o noclobber
+umask 077
+setup_dir=$(mktemp -d /tmp/kit-s3-setup.XXXXXXXX)
+
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
+  /usr/bin/x86_64-linux-gnu-gcc-11 -B/usr/bin/ -std=c11 -O2 \
+  -Wall -Wextra -Werror -fPIE -pie -fuse-ld=bfd -fno-use-linker-plugin \
+  -o "$setup_dir/install-toolchain" sandbox/local/install-toolchain.c -lcrypto
+
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C \
+  "$trusted_node" --input-type=module - "$setup_dir/verifier.mjs" <<'JS'
+import { buildSync } from 'esbuild';
+
+const { metafile } = buildSync({
+  entryPoints: ['sandbox/local/compose-toolchain.ts'],
+  outfile: process.argv[2],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  metafile: true,
+});
+const outputs = Object.values(metafile.outputs);
+if (outputs.length !== 1 || outputs[0].imports.some(
+  (item) => !item.external || !item.path.startsWith('node:'),
+)) throw new Error('expected one verifier with only Node built-in imports');
+JS
+
+/usr/bin/sha256sum -- "$trusted_node" "$setup_dir/verifier.mjs" \
+  "$setup_dir/install-toolchain"
+```
+
+Record the measured digests with the reviewed build inputs. For a disposable
+exercise, use a synthetic archive and its separately selected version and
+manifest digest. For live use, obtain D1 approval for the exact build inputs,
+tool and bundle digests, commands and destination. Set
+`reviewed_node_sha256`, `reviewed_verifier_sha256` and
+`reviewed_installer_sha256` from the selection for this invocation. Establish
+writer exclusion for the private install parent and its transaction state
+throughout publication or recovery.
+
+```bash
+install_parent="$setup_dir/versions"
+mkdir -m 700 -- "$install_parent"
+stage_receipt="$setup_dir/preparation.json"
+
+printf '%s  %s\n' \
+  "$reviewed_installer_sha256" "$setup_dir/install-toolchain" \
+  "$reviewed_node_sha256" "$trusted_node" \
+  | /usr/bin/sha256sum --check --strict
+./sandbox/local/provision-toolchain.sh \
+  "$trusted_node" "$bundle_version" "$reviewed_manifest_sha256" \
+  < "$offline_archive" > "$stage_receipt"
+/usr/bin/env -i LC_ALL=C "$setup_dir/install-toolchain" publish \
+  "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$trusted_node" "$reviewed_node_sha256" \
+  "$setup_dir/verifier.mjs" "$reviewed_verifier_sha256" "$stage_receipt"
+```
+
+A successful `publish` prints the durable receipt. Read it from stdout or
+from `receipt.json` under `$install_parent/.install-$bundle_version`. For a
+lost receipt or interrupted publication, keep the original parent, version,
+digest and transaction state. Recheck the installer digest and run `recover`
+with the same reviewed tool pins. Recovery uses the recorded identities and
+does not require the preparation receipt as an argument.
+
+```bash
+/usr/bin/env -i LC_ALL=C "$setup_dir/install-toolchain" recover \
+  "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$trusted_node" "$reviewed_node_sha256" \
+  "$setup_dir/verifier.mjs" "$reviewed_verifier_sha256"
+```
+
+If recovery reports a missing or conflicting destination after a recorded
+attempt, retain the state and stop for operator investigation. Preserve
+`intent.json` and `attempt.json` with any receipt. If there is no intent and
+the version is absent, retry `publish` with the original preparation receipt.
+Enrollment requires separate approval even after successful publication or
+recovery.
 
 ## S2 compiler and reproducible build
 
