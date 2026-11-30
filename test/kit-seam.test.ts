@@ -13,11 +13,12 @@
  *     inventory — this is what catches imaginary exports such as the old
  *     `wrapTool` / `SystemEntry` claims).
  */
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import * as ts from "typescript/unstable/ast";
+import { API } from "typescript/unstable/sync";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url))); // test/ → repo root
 const SEAM = join("src", "engine", "kit.ts");
@@ -39,9 +40,7 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
 }
 
 /** Every pi-durable/pi-ai module reference in one file, as `specifier` strings. */
-function findSdkReferences(file: string): string[] {
-	const kind = file.endsWith(".mjs") || file.endsWith(".js") ? ts.ScriptKind.JS : ts.ScriptKind.TS;
-	const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, /* setParentNodes */ true, kind);
+function findSdkReferences(source: ts.SourceFile): string[] {
 	const hits: string[] = [];
 	const record = (node: ts.Expression | undefined): void => {
 		if (node !== undefined && ts.isStringLiteral(node)) {
@@ -63,18 +62,17 @@ function findSdkReferences(file: string): string[] {
 				record(node.arguments[0]);
 			}
 		}
-		ts.forEachChild(node, visit);
+		node.forEachChild(visit);
 	};
 	visit(source);
 	return hits;
 }
 
 /** Exported names of a module, values and types alike (AST inventory). */
-function collectExportedNames(file: string): Set<string> {
-	const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, /* setParentNodes */ true, ts.ScriptKind.TS);
+function collectExportedNames(source: ts.SourceFile): Set<string> {
 	const names = new Set<string>();
-	const isExported = (node: ts.Node): boolean =>
-		ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+	const isExported = (node: { modifiers?: readonly ts.Node[] }): boolean =>
+		node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) ?? false;
 	const visit = (node: ts.Node): void => {
 		if (ts.isExportDeclaration(node)) {
 			// export { a, b } / export type { a, b } (from any module, incl. local)
@@ -96,28 +94,43 @@ function collectExportedNames(file: string): Set<string> {
 		) {
 			names.add(node.name.text);
 		}
-		ts.forEachChild(node, visit);
+		node.forEachChild(visit);
 	};
 	visit(source);
 	return names;
 }
 
 describe("pinned SDK import seam (M0-P02)", () => {
-	it("rejects any pi-durable/pi-ai reference outside src/engine/kit.ts (AST, incl. require/dynamic import)", () => {
-		const violations: string[] = [];
-		for (const root of SCAN_ROOTS) {
-			for (const file of collectSourceFiles(join(repoRoot, root))) {
-				if (relative(repoRoot, file) === SEAM) continue;
-				for (const specifier of findSdkReferences(file)) {
-					violations.push(`${relative(repoRoot, file)}: \`${specifier}\``);
-				}
+	const references = new Map<string, string[]>();
+	let kitExports: Set<string>;
+
+	beforeAll(() => {
+		const files = SCAN_ROOTS.flatMap((root) => collectSourceFiles(join(repoRoot, root)));
+		// TypeScript 7 exposes the AST through its native compiler's snapshot API.
+		const api = new API({ cwd: repoRoot });
+		try {
+			using snapshot = api.updateSnapshot({ openFiles: files });
+			for (const file of files) {
+				const path = relative(repoRoot, file);
+				const source = snapshot.getDefaultProjectForFile(file)?.program.getSourceFile(file);
+				if (!source) throw new Error(`TypeScript did not parse ${path}`);
+				references.set(path, findSdkReferences(source));
+				if (path === SEAM) kitExports = collectExportedNames(source);
 			}
+		} finally {
+			api.close();
 		}
+	});
+
+	it("rejects any pi-durable/pi-ai reference outside src/engine/kit.ts (AST, incl. require/dynamic import)", () => {
+		const violations = [...references].flatMap(([path, specifiers]) =>
+			path === SEAM ? [] : specifiers.map((specifier) => `${path}: \`${specifier}\``),
+		);
 		expect(violations).toEqual([]);
 	});
 
 	it("keeps the seam real: kit.ts is the file that imports the pinned SDK", () => {
-		const hits = findSdkReferences(join(repoRoot, SEAM));
+		const hits = references.get(SEAM) ?? [];
 		for (const pkg of SDK_PACKAGES) {
 			expect(hits.some((h) => h === pkg || h.startsWith(`${pkg}/`))).toBe(true);
 		}
@@ -133,8 +146,7 @@ describe("pinned SDK import seam (M0-P02)", () => {
 		const listed = new Set<string>();
 		for (const m of section!.matchAll(/`([A-Za-z_$][A-Za-z0-9_$]*)`/g)) listed.add(m[1]!);
 		expect(listed.size).toBeGreaterThan(0);
-		const exported = collectExportedNames(join(repoRoot, SEAM));
-		const unresolved = [...listed].filter((name) => !exported.has(name));
+		const unresolved = [...listed].filter((name) => !kitExports.has(name));
 		expect(unresolved).toEqual([]);
 	});
 
