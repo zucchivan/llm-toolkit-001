@@ -17,7 +17,10 @@ for a fresh session. See [the skill](.agents/skills/next-prompt/SKILL.md).
 
 ## Working defaults
 
-- Do not commit unless the task asks for it.
+- Commit small, coherent changes locally as you finish them when you are
+  confident in the change and the relevant checks pass. Keep unrelated edits
+  out of each commit.
+- Push only when the user explicitly asks you to push.
 - Do not revert uncommitted changes you did not create; inspect `git status`
   first and build on top.
 - Keep the CLI as the engine/automation interface; the UI invokes it, never
