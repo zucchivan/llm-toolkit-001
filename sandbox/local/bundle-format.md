@@ -204,8 +204,10 @@ final LF rules as the manifest. The root has `schemaVersion` equal to 1 and a
 
 An empty `selection` encoded as `null` records that no pins have been
 enrolled. The operator supplies the trusted installed record's reviewed SHA-256
-separately. The builder checks the complete installed inventory and binds the
-native receipt to the selected install parent and directory creation identity.
+separately. The installer validates and syncs the existing receipt using the
+same checks as recovery and binds it to the selected parent and installed
+directory creation identity. It holds the transaction lock while the builder
+checks the complete inventory from the passed directory descriptor.
 Preparation stages and copied installations cannot stand in for that directory.
 
 The fixture contains the complete reviewed guest inventory laid out under

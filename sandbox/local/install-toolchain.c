@@ -187,23 +187,31 @@ static int open_pinned_tool(const char *path, const char *expected, bool executa
 	return fd;
 }
 
+static _Noreturn void exec_verifier(int tree, int lock, char *const args[])
+{
+	require(lseek(verifier_fd, 0, SEEK_SET) == 0, "cannot rewind sealed verifier");
+	int execution = fcntl(node_fd, F_DUPFD_CLOEXEC, 10);
+	int input = fcntl(tree, F_DUPFD_CLOEXEC, 10);
+	int script = fcntl(verifier_fd, F_DUPFD_CLOEXEC, 10);
+	int held_lock = lock < 0 ? -1 : fcntl(lock, F_DUPFD_CLOEXEC, 10);
+	if (execution < 0 || input < 0 || script < 0 || dup2(input, 3) != 3 ||
+		dup2(script, STDIN_FILENO) != STDIN_FILENO ||
+		(lock >= 0 && (held_lock < 0 || dup2(held_lock, 4) != 4)))
+		_exit(126);
+	char *const env[] = { "LC_ALL=C", NULL };
+	fexecve(execution, args, env);
+	_exit(126);
+}
+
 static void verify_tree(int tree)
 {
 	require(same_snapshot(file_stat(node_fd), node_snapshot), "pinned Node changed");
-	require(lseek(verifier_fd, 0, SEEK_SET) == 0, "cannot rewind sealed verifier");
 	pid_t child = fork();
 	require(child >= 0, "cannot start read-only inventory verifier");
 	if (child == 0) {
-		int execution = fcntl(node_fd, F_DUPFD_CLOEXEC, 10);
-		int input = fcntl(tree, F_DUPFD_CLOEXEC, 10);
-		int script = fcntl(verifier_fd, F_DUPFD_CLOEXEC, 10);
-		if (execution < 0 || input < 0 || script < 0 || dup2(input, 3) != 3 || dup2(script, STDIN_FILENO) != STDIN_FILENO)
-			_exit(126);
 		char *const args[] = { (char *)node_path, "--input-type=module", "-", "verify-tree-fd",
 			"--version", (char *)version, "--digest", (char *)digest, NULL };
-		char *const env[] = { "LC_ALL=C", NULL };
-		fexecve(execution, args, env);
-		_exit(126);
+		exec_verifier(tree, -1, args);
 	}
 	int status;
 	pid_t result;
@@ -481,9 +489,10 @@ static int open_state(int parent, const char *name, bool recover)
 	return state;
 }
 
-static int take_lock(int state)
+static int take_lock(int state, bool existing)
 {
-	int fd = openat(state, "lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+	int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+	int fd = openat(state, "lock", existing ? flags : flags | O_CREAT, 0600);
 	require(fd >= 0, "cannot open transaction lock");
 	check_private_record(fd);
 	require(flock(fd, LOCK_EX) == 0, "cannot lock transaction");
@@ -504,12 +513,18 @@ static void check_named_directory(int parent, const char *name, int held, const 
 	close(named);
 }
 
-static int validate_sibling(int parent, const char *name, const char *expected)
+static int open_sibling(int parent, const char *name, const char *expected)
 {
 	int fd = openat(parent, name, DIRECTORY_FLAGS);
 	require(fd >= 0, "recovery-required: transaction directory missing or inaccessible");
 	insist_private(fd);
 	check_identity(fd, expected);
+	return fd;
+}
+
+static int validate_sibling(int parent, const char *name, const char *expected)
+{
+	int fd = open_sibling(parent, name, expected);
 	verify_tree(fd);
 	check_named_directory(parent, name, fd, expected);
 	return fd;
@@ -537,20 +552,48 @@ static void prepare_transaction(int parent, const char *receipt, struct transact
 	sync_fd(parent);
 }
 
+struct install_records {
+	char intent[RECORD_CAP];
+	bool has_intent;
+	bool has_attempt;
+	bool has_receipt;
+};
+
+static void load_install_records(int parent, int state, struct install_records *records, struct transaction *tx)
+{
+	char attempt[RECORD_CAP], receipt[RECORD_CAP];
+	records->has_intent = read_record(state, "intent.json", records->intent);
+	records->has_attempt = read_record(state, "attempt.json", attempt);
+	records->has_receipt = read_record(state, "receipt.json", receipt);
+	require((!records->has_attempt || records->has_intent) && (!records->has_receipt || records->has_attempt) &&
+		(!records->has_attempt || !strcmp(records->intent, attempt)) &&
+		(!records->has_receipt || !strcmp(records->intent, receipt)),
+		"recovery-required: inconsistent durable install records");
+	if (records->has_intent) {
+		parse_transaction(records->intent, tx);
+		check_identity(parent, tx->parent_id);
+	}
+}
+
+static void sync_completed_install(int parent, int state, const struct transaction *tx, bool has_receipt)
+{
+	check_parent_path(tx->parent_id);
+	sync_fd(parent);
+	// A receipt name may be visible after a prior process died before syncing it.
+	if (has_receipt) {
+#ifdef KIT_INSTALL_TEST_FAULTS
+		if (getenv("KIT_INSTALL_TEST_FAIL_COMPLETION_SYNC")) state = -1;
+#endif
+		sync_fd(state);
+	}
+}
+
 static void install(int parent, int state, const char *stage_receipt, bool recover)
 {
-	char intent[RECORD_CAP], attempt[RECORD_CAP], receipt[RECORD_CAP];
-	bool has_intent = read_record(state, "intent.json", intent);
-	bool has_attempt = read_record(state, "attempt.json", attempt);
-	bool has_receipt = read_record(state, "receipt.json", receipt);
-	require((!has_attempt || has_intent) && (!has_receipt || has_attempt) &&
-		(!has_attempt || !strcmp(intent, attempt)) && (!has_receipt || !strcmp(intent, receipt)),
-		"recovery-required: inconsistent durable install records");
-
+	struct install_records records;
 	struct transaction tx = {0};
-	if (has_intent) {
-		parse_transaction(intent, &tx);
-		check_identity(parent, tx.parent_id);
+	load_install_records(parent, state, &records, &tx);
+	if (records.has_intent) {
 		if (!recover) {
 			struct transaction supplied = {0};
 			receive_stage(stage_receipt, &supplied);
@@ -561,16 +604,16 @@ static void install(int parent, int state, const char *stage_receipt, bool recov
 		identity(parent, tx.parent_id);
 		prepare_transaction(parent, stage_receipt, &tx);
 		fault_point("before-intent");
-		encode_transaction(&tx, intent);
-		persist_record(state, "intent.json", intent);
+		encode_transaction(&tx, records.intent);
+		persist_record(state, "intent.json", records.intent);
 		fault_point("after-intent");
 	}
 
-	if (!has_attempt) {
+	if (!records.has_attempt) {
 		require(absent(parent, version), "destination version is occupied");
 		int sibling = validate_sibling(parent, tx.sibling, tx.sibling_id);
 		struct stat verified = file_stat(sibling);
-		persist_record(state, "attempt.json", intent);
+		persist_record(state, "attempt.json", records.intent);
 		fault_point("after-attempt");
 		check_parent_path(tx.parent_id);
 		require(same_snapshot(verified, file_stat(sibling)), "recovery-required: verified sibling changed");
@@ -583,16 +626,32 @@ static void install(int parent, int state, const char *stage_receipt, bool recov
 		close(sibling);
 	}
 	close(validate_sibling(parent, version, tx.sibling_id));
-	check_parent_path(tx.parent_id);
-	sync_fd(parent);
-	// A receipt name may be visible after a prior process died before syncing it.
-	if (has_receipt) sync_fd(state);
+	sync_completed_install(parent, state, &tx, records.has_receipt);
 	fault_point("after-parent-sync");
-	if (!has_receipt) {
-		persist_record(state, "receipt.json", intent);
+	if (!records.has_receipt) {
+		persist_record(state, "receipt.json", records.intent);
 		fault_point("after-receipt");
 	}
-	require(fputs(intent, stdout) >= 0 && fflush(stdout) == 0, "could not report durable receipt");
+	require(fputs(records.intent, stdout) >= 0 && fflush(stdout) == 0, "could not report durable receipt");
+}
+
+static _Noreturn void fixture(int parent, int state, int lock, char *const argv[])
+{
+	struct install_records records;
+	struct transaction tx = {0};
+	load_install_records(parent, state, &records, &tx);
+	require(records.has_receipt, "recovery-required: installation receipt is missing");
+	int tree = open_sibling(parent, version, tx.sibling_id);
+	sync_completed_install(parent, state, &tx, true);
+	check_named_directory(parent, version, tree, tx.sibling_id);
+	require(same_snapshot(file_stat(node_fd), node_snapshot), "pinned Node changed");
+
+	// The sealed builder validates the complete inventory from FD 3 before staging.
+	// FD 4 keeps the native transaction lock held until the builder exits.
+	char *const args[] = { (char *)node_path, "--input-type=module", "-", "fixture-rootfs-fd",
+		"--install", argv[2], "--version", argv[3], "--digest", argv[4], "--lock", argv[9],
+		"--lock-digest", argv[10], "--output-parent", argv[11], NULL };
+	exec_verifier(tree, lock, args);
 }
 
 int main(int argc, char **argv)
@@ -601,10 +660,12 @@ int main(int argc, char **argv)
 	require(operator_uid != 0 && operator_uid == geteuid() && getgid() == getegid(),
 		"installation requires an unprivileged operator");
 	umask(077);
-	require(argc >= 2, "expected publish or recover");
+	require(argc >= 2, "expected publish, recover or fixture");
 	bool recover = !strcmp(argv[1], "recover");
-	require((recover && argc == 9) || (!strcmp(argv[1], "publish") && argc == 10),
-		"usage: install-toolchain publish|recover PARENT VERSION SHA256 NODE NODE_SHA256 BUNDLED_VERIFIER VERIFIER_SHA256 [STAGE_RECEIPT]");
+	bool build_fixture = !strcmp(argv[1], "fixture");
+	require((recover && argc == 9) || (!strcmp(argv[1], "publish") && argc == 10) || (build_fixture && argc == 12),
+		"usage: install-toolchain publish|recover|fixture PARENT VERSION SHA256 NODE NODE_SHA256 BUNDLED_VERIFIER "
+		"VERIFIER_SHA256 [STAGE_RECEIPT | FIXTURE_LOCK LOCK_SHA256 OUTPUT_PARENT]");
 	version = argv[3];
 	digest = argv[4];
 	install_parent = argv[2];
@@ -621,8 +682,9 @@ int main(int argc, char **argv)
 	insist_private(parent);
 	char state_name[48];
 	snprintf(state_name, sizeof(state_name), ".install-%s", version);
-	int state = open_state(parent, state_name, recover);
-	int lock = take_lock(state);
+	int state = open_state(parent, state_name, recover || build_fixture);
+	int lock = take_lock(state, build_fixture);
+	if (build_fixture) fixture(parent, state, lock, argv);
 	install(parent, state, recover ? NULL : argv[9], recover);
 	close(lock);
 	close(state);
