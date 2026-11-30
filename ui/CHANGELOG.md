@@ -4,6 +4,10 @@ Manual semver discipline: keep `package.json` version and the newest section
 in sync. The UI follows `ui/PRD.md` milestones; the kit's seam it consumes is
 `ui/PRD.md` Appendix A.
 
+## Unreleased — Vite 8
+
+- Pair Vite 8 with version 7 of the Svelte Vite plugin for builds and tests.
+
 ## Unreleased — continuous integration
 
 - Run the UI's typecheck, Svelte diagnostics, production build, and both test
