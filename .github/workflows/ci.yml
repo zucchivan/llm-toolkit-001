@@ -22,13 +22,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       # On a PR, the first parent of GitHub's test merge commit is the base.
       - name: Check pull request whitespace
         if: github.event_name == 'pull_request'
         run: git diff --check HEAD^1 HEAD
+
+      - name: Check new commits for private paths
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            range=HEAD^1..HEAD
+          elif [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            range=HEAD
+          else
+            if ! git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+              echo "Cannot check the push because its previous revision is unavailable." >&2
+              exit 1
+            fi
+            range="$PUSH_BEFORE..HEAD"
+          fi
+          .githooks/pre-commit --history "$range"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

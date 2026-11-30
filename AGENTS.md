@@ -32,6 +32,24 @@ for a fresh session. See [the skill](.agents/skills/next-prompt/SKILL.md).
 - For UI work, read `ui/PRD.md` before planning, and update `ui/CHANGELOG.md`
   for shipped milestones.
 
+## Private paths and review evidence
+
+- Keep real workstation paths, home-directory layouts, checkout and scratch
+  locations, local account identifiers, and private artifact or repository
+  locators out of Git. This applies to docs, examples, commands, copied logs,
+  generated evidence, and commit messages, including in private repositories.
+- Use repository-relative paths, caller-supplied variables, or clearly
+  synthetic examples in tracked files. Published interface paths and fixed
+  guest paths are fine. Keep exact local commands, unsigned working evidence
+  and artifact maps in an operator-controlled directory outside all Git
+  worktrees, using mode `0700` for the directory and `0600` for sensitive
+  files. Use content digests to bind portable release records to that evidence.
+- Enable the versioned staged-path check once per clone with
+  `git config --local core.hooksPath .githooks`. For uncommitted handoffs
+  involving docs, logs, commands, or evidence, run
+  `.githooks/pre-commit --worktree`. CI scans new commits on pull requests
+  and pushes. Check private locators before sharing.
+
 ## Storage awareness
 
 - Treat disk space as limited. Before creating large temporary datasets,

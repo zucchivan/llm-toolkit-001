@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+diff_options=(
+  --no-color --no-ext-diff --no-textconv --no-renames --no-relative --no-prefix
+  --output-indicator-new=+ --output-indicator-old=- --output-indicator-context=' '
+  --unified=0
+)
+
+added_lines() {
+  case "${1:-}" in
+    '') git diff "${diff_options[@]}" --cached -- ;;
+    --history)
+      if [[ $# != 2 ]]; then
+        printf 'Usage: %s --history REVISION_RANGE\n' "$0" >&2
+        return 2
+      fi
+      git log "${diff_options[@]}" --format= --patch --root --diff-merges=first-parent \
+        --end-of-options "$2" --
+      ;;
+    --worktree)
+      git diff "${diff_options[@]}" HEAD -- || return
+      git ls-files --others --exclude-standard -z |
+        while IFS= read -r -d '' path; do
+          status=0
+          git diff "${diff_options[@]}" --no-index -- /dev/null "$path" || status=$?
+          if (( status > 1 )); then return "$status"; fi
+        done
+      ;;
+    *) printf 'Usage: %s [--worktree | --history REVISION_RANGE]\n' "$0" >&2; return 2 ;;
+  esac
+}
+
+added_lines "$@" | LC_ALL=C awk '
+  function has_private_path(line, tail, prefix, suffix) {
+    if (line ~ /[A-Za-z]:[\\/]Users[\\/][[:alnum:]_.@-]+/ ||
+        line ~ /file:\/\/[\/[:alnum:]]/) return 1
+
+    tail = line
+    while (match(tail, /\/(home|Users)\/[[:alnum:]_.@-]+/)) {
+      prefix = substr(tail, RSTART, RLENGTH)
+      if (prefix != "/home/worker") return 1
+      tail = substr(tail, RSTART + RLENGTH)
+    }
+
+    while (match(line, /\/tmp\/[[:alnum:]_.-]+/)) {
+      prefix = substr(line, RSTART, RLENGTH)
+      line = substr(line, RSTART + RLENGTH)
+      suffix = prefix
+      sub(/^.*[.-]/, "", suffix)
+      # Catch generated directory names and allow mktemp templates.
+      if (suffix != prefix && length(suffix) >= 6 && suffix !~ /^[Xx]+$/ &&
+          (prefix ~ /\.[[:alnum:]]+$/ || suffix ~ /[0-9A-Z]/)) return 1
+    }
+    return 0
+  }
+
+  /^diff --git / { file = ""; in_hunk = 0; next }
+  !in_hunk && /^\+\+\+ / {
+    file = substr($0, 5)
+    sub(/\t$/, "", file)
+    next
+  }
+  /^@@ / {
+    split($3, range, ",")
+    line = substr(range[1], 2) + 0
+    in_hunk = 1
+    next
+  }
+  in_hunk && /^\+/ {
+    if (has_private_path(substr($0, 2)) && !reported[file, line]++) {
+      printf "Possible private path: %s:%d\n", file, line
+      found = 1
+    }
+    line++
+  }
+  in_hunk && /^ / { line++ }
+  END { if (found) exit 1 }
+' >&2
