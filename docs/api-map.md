@@ -1,9 +1,8 @@
 # api-map
 
-Exact exports of `@earendil-works/pi-durable@1.5.0` /
-`@earendil-works/pi-ai@1.5.0` this kit uses, per engine module. Pinned versions:
-recorded at build time 2026-11-05 (`npm dist-tags latest`; `durable_readme.md`
-in the research bundle describes the same release).
+Exact exports of `@earendil-works/pi-durable@1.6.1` /
+`@earendil-works/pi-ai@1.6.1` this kit uses, per engine module. Pinned versions:
+declared in the root package manifest and resolved by the root lockfile.
 
 **The seam is closed (M0-P02).** Every pi-durable/pi-ai reference in src, test,
 and ui code — value imports, type-only imports, subpaths, faux helpers, and
@@ -16,6 +15,17 @@ also fails when an export named in the kit.ts section below does not actually
 resolve from kit.ts. (`@earendil-works/chord` context primitives are not part
 of the pinned surface; context types may be imported where needed.)
 
+## Upgrade a project from pi-durable 1.5.0
+
+Finish or resolve active work with the old kit before upgrading. With the CLI
+and UI stopped, take a snapshot of the project, including `.orch/` and Git
+metadata and refs. Keep that snapshot with the old installation for rollback.
+
+Update the project's `[engine].piDurable` to `"1.6.1"` before opening it with
+the new kit. This changes a reviewed plan input. Review and approve a fresh plan
+before executing work with the new SDK. Use the pre-upgrade snapshot for rollback:
+the 1.5.0 harness can refuse task records written by the 1.6.1 harness.
+
 ## src/engine/kit.ts — the import seam
 
 Every name below is an actual export of kit.ts (that is the test's contract).
@@ -25,7 +35,7 @@ SDK values, re-exported by module:
 - documents/entries: `defineDoc`, `defineEntry`, `AssistantEntry`, `ResetEntry`,
   `UserEntry`, `ToolResultEntry`, `CompactionEntry`, `LiveDoc`, `UsageDoc`
 - extension machinery: `createRegistry`, `defineExtension`, `defineTool`,
-  `hook`, `section`, `runEndTask` (kept for the afterRun alternative noted
+  `hook`, `section`, `hookTask` (kept for the afterRun alternative noted
   below), `GenerationTask`, `ToolTask`
 - tasks: `defineTask` and the task shape `Task` (`@earendil-works/pi-durable`
   root)
@@ -476,7 +486,7 @@ not an OS sandbox.
   checks and breakers read fresh state mid-loop, and quarantine/rollback needs
   the git shell anyway.
 - Alternative (viable, same APIs): an `afterRun` hook on `GenerationTask`
-  (`hook(GenerationTask, { afterRun })` returning `runEndTask(KitGateTask, …)`
+  (`hook(GenerationTask, { afterRun })` returning `hookTask(KitGateTask, …)`
   where `KitGateTask` is a `defineTask` of the recipes) runs gates as owned
   child tasks with the durability of the state machine; the trade-off is gate
   diagnostics living in task state rather than driver logs, and abort semantics

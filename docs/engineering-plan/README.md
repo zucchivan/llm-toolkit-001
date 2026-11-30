@@ -229,7 +229,7 @@ This is the normative v2 init template shape (TOML). Do **not** write future key
 ```toml
 configVersion = 2
 [engine]
-piDurable = "1.5.0"
+piDurable = "1.6.1"
 maxTurns = 50                 # integer >=1
 retryLimit = 3                # 1 initial wave + up to 3 repairs
 [roles.planner]

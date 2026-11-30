@@ -13,7 +13,7 @@
  * All pi-durable surface reaches this module through `./kit.ts` — the pinned,
  * mechanically enforced seam (M0-P02). This module never imports the SDK.
  */
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc } from "./kit.ts";
 import type { JsonObject, SessionDocToken } from "./kit.ts";
 import { KIT_VERSION } from "../config.ts";
