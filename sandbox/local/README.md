@@ -201,8 +201,10 @@ recovery.
 
 ### Build an offline fixture rootfs
 
-Run the executable script from a trusted, sanitized operator environment
-and kit checkout with a reviewed absolute path to the host Node executable.
+Run the executable script from a trusted, sanitized operator environment.
+Use the reviewed installer, host Node and bundled verifier from the installer
+setup above. Check the installer digest against the reviewed selection before
+invoking the script. The installer checks the Node and verifier digests.
 Use unprivileged Linux x86_64 and an
 operator-owned, mode-`0700` output parent outside the installation and target
 checkout. The install parent, output parent and installed pin record use
@@ -212,16 +214,20 @@ installed inputs under exclusive operator control during the build.
 
 ```bash
 /usr/bin/env -i ./sandbox/local/make-fixture-rootfs.sh \
-  "$trusted_node" "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$setup_dir/install-toolchain" "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$trusted_node" "$reviewed_node_sha256" "$setup_dir/verifier.mjs" "$reviewed_verifier_sha256" \
   "$installed_fixture_lock" "$reviewed_fixture_lock_sha256" "$private_output_parent"
 ```
 
-The script starts the host Node process with an empty environment and uses only
-the kit's offline tooling. The inputs are the exact installed version,
-its matching durable native installer records, and an explicitly selected
-trusted installed copy of `fixture-assets.lock.json`. Take the manifest
-digest from the reviewed toolchain selection and the lock digest from the
-independent fixture review. The checked-in lock has an empty selection
+The script starts the native installer with an empty environment. The installer
+validates the complete transaction records under its existing lock, syncs the
+install parent and receipt directory, then passes the verified installation
+directory and held lock to the sealed builder. A visible receipt from an
+interrupted install is synced before the builder runs. A missing receipt
+requires the explicit recovery command above. The fixture lock is an
+explicitly selected trusted installed copy of `fixture-assets.lock.json`.
+Take the manifest digest from the reviewed toolchain selection and the lock
+digest from the independent fixture review. The checked-in lock has an empty selection
 pending measurement and review of the real assets. The [fixture format](bundle-format.md#offline-fixture-rootfs)
 defines the pin fields and inventory digest.
 
@@ -239,8 +245,9 @@ accept that record from a successful invocation. The path names a fresh
 `rootfs` under a private output sibling and belongs to the caller. Validation
 of the staged tree precedes the final rename and receipt. Handled interruptions
 or refusals remove the private candidate when it remains at its original name.
-A hard exit or unexpected substitution may leave residue without a completion
-record. Never adopt a directory by discovery.
+A hard exit can leave an unpublished `guest` directory or a renamed
+`rootfs` without a successful invocation. A retry builds in a fresh
+directory. Never adopt a directory by discovery.
 
 The focused tests exercise the builder from a disposable native installation.
 See the [synthetic fixture evidence](../../docs/engineering-plan/evidence/M1-P03.md#s3-offline-fixture-evidence).
@@ -437,7 +444,8 @@ exist**:
 
 ```bash
 /usr/bin/env -i ./sandbox/local/make-fixture-rootfs.sh \
-  "$trusted_node" "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$setup_dir/install-toolchain" "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$trusted_node" "$reviewed_node_sha256" "$setup_dir/verifier.mjs" "$reviewed_verifier_sha256" \
   "$installed_fixture_lock" "$reviewed_fixture_lock_sha256" "$private_output_parent"
 KIT_TEST_BACKEND=local npm test -- test/sandbox-conformance.test.ts
 ```

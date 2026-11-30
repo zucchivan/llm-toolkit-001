@@ -1328,13 +1328,14 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 	type Fixture = {
 		parent: string; output: string; lock: string; assets: ReturnType<typeof fixtureBundle>["assets"];
 		pins: { schemaVersion: number; selection: { bundleVersion: string; manifestSha256: string; nodeVersion: string; inventorySha256: string } };
-		build: (out?: string, options?: { lockDigest?: string; manifestDigest?: string; preload?: string }) => ReturnType<typeof spawnSync<string>>;
+		build: (out?: string, options?: { lockDigest?: string; manifestDigest?: string; preload?: string; failCompletionSync?: boolean }) => ReturnType<typeof spawnSync<string>>;
+		recover: () => ReturnType<typeof spawnSync<string>>;
 	};
 
-	async function withFixture(run: (fixture: Fixture) => Promise<void>, bundle = fixtureBundle()) {
+	async function withFixture(run: (fixture: Fixture) => Promise<void>, bundle = fixtureBundle(), interruptInstall?: string) {
 		await withPublisher(async ({ parent, selection, argumentsFor, command }) => {
-			const installed = command(argumentsFor("publish"));
-			expect(installed.status, installed.stderr).toBe(0);
+			const installed = command(argumentsFor("publish"), interruptInstall);
+			expect(installed.status, installed.stderr).toBe(interruptInstall ? 86 : 0);
 			const lock = join(parent, "fixture-assets.lock.json");
 			const pins = { schemaVersion: 1, selection: {
 				...selection, nodeVersion: "0.0.1", inventorySha256: bundleSha256(bundleBytes(expectedFixtureInventory(bundle.assets))),
@@ -1343,23 +1344,29 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 			await writeFile(lock, pinBytes, { mode: 0o600 });
 			const output = await mkdtemp("/tmp/kit-fixture-test-output-");
 			try {
-				await run({ parent, output, lock, assets: bundle.assets, pins, build: (out = output, options = {}) => {
+				const build: Fixture["build"] = (out = output, options = {}) => {
 					const digest = options.manifestDigest ?? selection.manifestSha256;
 					const lockDigest = options.lockDigest ?? bundleSha256(pinBytes);
 					const processOptions = {
 						cwd: out, encoding: "utf8" as const, timeout: 15_000,
 						env: { PATH: "/no-tools", NODE_OPTIONS: "--invalid-option", BASH_ENV: "/wrong", KIT_FIXTURE: "/wrong" },
 					};
+					let builderScript = verifier;
+					let builderHash = verifierHash;
 					if (options.preload) {
-						// Use a reviewed-tool stand-in to inject faults after a real staged write.
-						const source = fileURLToPath(new URL("../sandbox/local/compose-toolchain.ts", import.meta.url));
+						// Pin a test-only bundled builder with a built-in fault injector.
 						const preload = "data:text/javascript;base64," + Buffer.from(options.preload).toString("base64");
-						return spawnSync(node, ["--import", preload, source, "fixture-rootfs", "--install", parent,
-							"--version", selection.bundleVersion, "--digest", digest, "--lock", lock,
-							"--lock-digest", lockDigest, "--output-parent", out], { ...processOptions, env: { LC_ALL: "C" } });
+						const script = Buffer.concat([Buffer.from(`import "${preload}";\n`), archiveFs.readFileSync(verifier)]);
+						builderHash = bundleSha256(script);
+						builderScript = join(tools, "fixture-" + builderHash + ".mjs");
+						if (!archiveFs.existsSync(builderScript)) archiveFs.writeFileSync(builderScript, script, { mode: 0o600, flag: "wx" });
 					}
-					return spawnSync(fixtureBuilder, [node, parent, selection.bundleVersion, digest, lock, lockDigest, out], processOptions);
-				} });
+					const args = [parent, selection.bundleVersion, digest, node, nodeHash, builderScript, builderHash, lock, lockDigest, out];
+					if (options.failCompletionSync) return command(["fixture", ...args], undefined, { KIT_INSTALL_TEST_FAIL_COMPLETION_SYNC: "1" });
+					return spawnSync(fixtureBuilder, [binary, ...args], processOptions);
+				};
+				await run({ parent, output, lock, assets: bundle.assets, pins, build,
+					recover: () => command(argumentsFor("recover")) });
 			} finally {
 				await rm(output, { recursive: true, force: true });
 			}
@@ -1398,11 +1405,14 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 		await withFixture(async ({ output, lock, pins, build }) => {
 			const wrong = "0".repeat(64);
 			await expectFixtureRefusal(output, build(output, { lockDigest: wrong }), /lock digest mismatch/);
-			await expectFixtureRefusal(output, build(output, { manifestDigest: wrong }), /mismatched fixture asset pins/);
+			await expectFixtureRefusal(output, build(output, { manifestDigest: wrong }), /mismatched transaction record/);
+			await chmod(lock, 0o644);
+			await expectFixtureRefusal(output, build(), /unsafe fixture asset lock mode/);
 			await rm(lock);
 			await expectFixtureRefusal(output, build(), /ENOENT/);
 			for (const [selection, diagnostic] of [
 				[null, /missing reviewed fixture asset pins/],
+				[{ ...pins.selection, manifestSha256: wrong }, /mismatched fixture asset pins/],
 				[{ ...pins.selection, inventorySha256: wrong }, /inventory pin mismatch/],
 				[{ ...pins.selection, nodeVersion: "0.0.2" }, /pinned guest Node version/],
 				[{ ...pins.selection, nodeVersion: undefined }, /invalid or mismatched fixture asset pins/],
@@ -1419,7 +1429,7 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 			const installed = join(parent, selection.bundleVersion);
 			const receipt = join(parent, ".install-" + selection.bundleVersion, "receipt.json");
 			await rename(receipt, receipt + ".held");
-			await expectFixtureRefusal(output, build(), /ENOENT/);
+			await expectFixtureRefusal(output, build(), /installation receipt is missing/);
 			await rename(receipt + ".held", receipt);
 			const attempt = join(dirname(receipt), "attempt.json");
 			await rename(attempt, attempt + ".held");
@@ -1446,8 +1456,29 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 
 			await rename(installed, installed + ".held");
 			await cp(installed + ".held", installed, { recursive: true });
-			await expectFixtureRefusal(output, build(), /receipt does not match/);
+			await expectFixtureRefusal(output, build(), /recorded directory identity changed/);
 		});
+	});
+
+	it("requires recovery when interrupted installation has no receipt", async () => {
+		await withFixture(async ({ output, build, recover }) => {
+			await expectFixtureRefusal(output, build(), /installation receipt is missing/);
+			const recovered = recover();
+			expect(recovered.status, recovered.stderr).toBe(0);
+			const built = build();
+			expect(built.status, built.stderr).toBe(0);
+		}, fixtureBundle(), "before-receipt-link");
+	});
+
+	it("reconciles an install interrupted before its receipt was synced", async () => {
+		await withFixture(async ({ output, build, assets }) => {
+			await expectFixtureRefusal(output, build(output, { failCompletionSync: true }), /durability sync failed/);
+			const built = build();
+			expect(built.status, built.stderr).toBe(0);
+			const { directory } = JSON.parse(built.stdout);
+			expect(directory).toEqual(expect.stringContaining(output + "/.fixture-"));
+			expect(await observeFixture(directory)).toEqual(expectedFixtureInventory(assets));
+		}, fixtureBundle(), "before-receipt-sync");
 	});
 
 	it.each([
@@ -1539,6 +1570,43 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 			expect(await readdir(join(output, foreign))).toEqual(["sentinel"]);
 			expect(await readFile(join(output, foreign, "sentinel"), "utf8")).toBe("foreign");
 			expect(await readdir(join(output, foreign + "-original"))).toEqual(["guest"]);
+		});
+	});
+
+	it("withholds success when fixture publication or receipt delivery is interrupted", async () => {
+		await withFixture(async ({ output, build }) => {
+			const afterRename = (signal: string) => `
+				import fs from "node:fs";
+				import { syncBuiltinESMExports } from "node:module";
+				const rename = fs.renameSync;
+				fs.renameSync = (from, to) => {
+					rename(from, to);
+					if (to.endsWith("/rootfs")) process.kill(process.pid, "${signal}");
+				};
+				syncBuiltinESMExports();
+			`;
+			await expectFixtureRefusal(output, build(output, { preload: afterRename("SIGTERM") }), /interrupted by SIGTERM/);
+			const failedReceipt = `
+				import fs from "node:fs";
+				import { syncBuiltinESMExports } from "node:module";
+				const write = fs.writeSync;
+				fs.writeSync = (fd, ...args) => {
+					if (fd === 1) throw new Error("simulated receipt delivery failure");
+					return write(fd, ...args);
+				};
+				syncBuiltinESMExports();
+			`;
+			await expectFixtureRefusal(output, build(output, { preload: failedReceipt }), /receipt delivery failure/);
+
+			const killed = build(output, { preload: afterRename("SIGKILL") });
+			expect(killed.signal).toBe("SIGKILL");
+			expect(killed.stdout).toBe("");
+			const residue = await readdir(output);
+			expect(residue).toHaveLength(1);
+			expect(await readdir(join(output, residue[0]!))).toEqual(["rootfs"]);
+			const retried = build();
+			expect(retried.status, retried.stderr).toBe(0);
+			expect(JSON.parse(retried.stdout).directory).not.toContain(residue[0]!);
 		});
 	});
 

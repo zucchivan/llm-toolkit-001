@@ -644,7 +644,8 @@ function canonical(value: unknown): Buffer {
 }
 
 function fixturePins(path: string, digest: string, bundleVersion: string, manifestSha256: string) {
-	const bytes = inAbsoluteParent(path, (parent, name) => readRegular(fdChild(parent, name), 2048).bytes);
+	const { bytes, mode } = inAbsoluteParent(path, (parent, name) => readRegular(fdChild(parent, name), 2048));
+	requireCondition(mode === 0o600, "unsafe fixture asset lock mode");
 	requireCondition(sha256(bytes) === digest, "fixture asset lock digest mismatch");
 	const lock = object(JSON.parse(bytes.toString("utf8")));
 	closed(lock, ["schemaVersion", "selection"]);
@@ -663,50 +664,13 @@ function privateDirectoryIdentity(fd: number) {
 	const stat = fstatSync(fd, { bigint: true });
 	requireCondition(stat.isDirectory() && stat.uid === BigInt(process.getuid!()) &&
 		(stat.mode & 0o7777n) === 0o700n && stat.birthtimeNs > 0n, "expected private operator-owned directory with creation identity");
-	// Match the native installer's statx receipt encoding for Linux dev_t.
-	const major = (stat.dev >> 8n & 0xfffn) | (stat.dev >> 32n & 0xfffff000n);
-	const minor = (stat.dev & 0xffn) | (stat.dev >> 12n & 0xffffff00n);
-	const second = 1_000_000_000n;
-	return [major, minor, stat.ino, stat.birthtimeNs / second, stat.birthtimeNs % second].join(":");
-}
-
-function readInstallationReceipt(parent: number, installPath: string, version: string, digest: string, installed: number) {
-	return inDirectory(fdChild(parent, ".install-" + version), (state) => {
-		privateDirectoryIdentity(state);
-		const device = fstatSync(parent).dev;
-		const readRecord = (name: string) => {
-			const { bytes, mode } = readRegular(fdChild(state, name), 2047, device);
-			requireCondition(mode === 0o600, "unsafe installation record mode");
-			return bytes;
-		};
-		const bytes = readRecord("receipt.json");
-		requireCondition(bytes.equals(readRecord("attempt.json")) && bytes.equals(readRecord("intent.json")),
-			"inconsistent durable install records");
-		const receipt = object(JSON.parse(bytes.toString("utf8")));
-		requireCondition(bytes.equals(Buffer.from(JSON.stringify(receipt) + "\n")) &&
-			receipt.version === version && receipt.digest === digest && receipt.parentPath === installPath &&
-			receipt.parentId === privateDirectoryIdentity(parent) && receipt.siblingId === privateDirectoryIdentity(installed),
-			"installation receipt does not match the selected installed object");
-		return bytes;
-	});
+	return [stat.dev, stat.ino, stat.birthtimeNs].join(":");
 }
 
 function openFixtureDirectory(path: string) {
 	requireCondition(path.length <= 512 && path.slice(1).split("/").every((part) => /^[A-Za-z0-9._+@-]{1,255}$/.test(part)),
 		"unsafe fixture directory path");
 	return inAbsoluteParent(path, (parent, name) => openSync(fdChild(parent, name), directoryFlags));
-}
-
-function withInstalledFixtureBundle<T>(
-	installPath: string, version: string, digest: string, visit: (installed: number, receipt: Buffer) => T,
-) {
-	const parent = openFixtureDirectory(installPath);
-	try {
-		return inDirectory(fdChild(parent, version), (installed) =>
-			visit(installed, readInstallationReceipt(parent, installPath, version, digest, installed)));
-	} finally {
-		closeSync(parent);
-	}
 }
 
 function fixtureInventory(guest: readonly FileRecord[]) {
@@ -742,10 +706,9 @@ async function buildFixture(installPath: string, version: string, digest: string
 	try {
 		outputFd = openFixtureDirectory(output);
 		const outputIdentity = privateDirectoryIdentity(outputFd);
-		const { files, manifest, receipt } = withInstalledFixtureBundle(installPath, version, digest, (installed, receipt) => {
-			const measured = measureTree(installed, true);
-			return { files: measured.files, manifest: validateLocalBundle(measured.manifest!, measured.files, selection), receipt };
-		});
+		// The native installer admits FD 3 while holding its transaction lock.
+		const { files, manifest: installedManifest } = measureTree(3, true);
+		const manifest = validateLocalBundle(installedManifest!, files, selection);
 		const node = manifest.files.find(({ role }) => role === "node");
 		const nodeSource = manifest.sources.find(({ id }) => id === node?.source);
 		requireCondition(node?.path === "guest/opt/kit/bin/node" &&
@@ -778,22 +741,22 @@ async function buildFixture(installPath: string, version: string, digest: string
 			await yieldToSignals();
 			cancel.signal.throwIfAborted();
 
-			withInstalledFixtureBundle(installPath, version, digest, (_installed, currentReceipt) => {
-				requireCondition(receipt.equals(currentReceipt), "installation receipt changed during fixture build");
-			});
-			const currentOutput = openFixtureDirectory(output);
-			try {
-				requireCondition(privateDirectoryIdentity(currentOutput) === outputIdentity, "fixture output parent changed");
-				const name = posix.basename(scratch);
-				inDirectory(fdChild(currentOutput, name), (currentStage) => {
-					requireCondition(privateDirectoryIdentity(currentStage) === scratchIdentity, "fixture stage was substituted");
+			const name = posix.basename(scratch);
+			const checkOutputPath = () => inAbsoluteParent(output, (parent, leaf) => {
+				inDirectory(fdChild(parent, leaf), (currentOutput) => {
+					requireCondition(privateDirectoryIdentity(currentOutput) === outputIdentity, "fixture output parent changed");
+					inDirectory(fdChild(currentOutput, name), (currentStage) => {
+						requireCondition(privateDirectoryIdentity(currentStage) === scratchIdentity, "fixture stage was substituted");
+					});
 				});
-				renameSync(fdChild(stage, "guest"), fdChild(stage, "rootfs"));
-				const result = canonical({ directory: output + "/" + name + "/rootfs", selection });
-				requireCondition(writeSync(1, result) === result.length, "incomplete fixture receipt");
-			} finally {
-				closeSync(currentOutput);
-			}
+			});
+			const result = canonical({ directory: output + "/" + name + "/rootfs", selection });
+			checkOutputPath();
+			renameSync(fdChild(stage, "guest"), fdChild(stage, "rootfs"));
+			await yieldToSignals();
+			cancel.signal.throwIfAborted();
+			checkOutputPath();
+			requireCondition(writeSync(1, result) === result.length, "incomplete fixture receipt");
 		} finally {
 			closeSync(stage);
 		}
@@ -972,7 +935,7 @@ async function main([command, ...values]: string[]) {
 		requireCondition(versionPattern.test(version) && digestPattern.test(digest), "invalid reviewed selection");
 		const { files, manifest } = measureTree(3, true);
 		validateLocalBundle(manifest!, files, { bundleVersion: version, manifestSha256: digest });
-	} else if (command === "fixture-rootfs") {
+	} else if (command === "fixture-rootfs-fd") {
 		const [install, version, digest, lock, lockDigest, output] = argumentsFor(values,
 			["install", "version", "digest", "lock", "lock-digest", "output-parent"]) as [string, string, string, string, string, string];
 		await buildFixture(install, version, digest, lock, lockDigest, output);
@@ -998,7 +961,7 @@ async function main([command, ...values]: string[]) {
 		const plan = inputPlan(planPath);
 		await emit(plan, mapFiles(memberMap, plan, true), tree, evidence, archive);
 	} else {
-		throw new Error("expected inspect, project, compose, emit, verify-tree-fd or fixture-rootfs");
+		throw new Error("expected inspect, project, compose, emit, verify-tree-fd or fixture-rootfs-fd");
 	}
 }
 
