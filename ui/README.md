@@ -346,6 +346,11 @@ The server:
 
 ## Commands
 
+For a UI checkout, use a Node version supported by jsdom 31:
+Node 22.22.2 or later on the 22.x line, Node 24.15.0 or later on 24.x, or
+Node 26 and above. This applies to installing the UI development dependencies
+and running component tests. The built UI's runtime minimum remains Node 22.19.
+
 ```bash
 npm --prefix ui install          # deps + package-lock.json (own, never a root workspace)
 npm --prefix ui run dev          # build client, then start the API server (dev loop)
