@@ -4,8 +4,8 @@
 loop still executes project tools/gates/probes on the host. Use trusted projects
 and fixtures only. The S2 native source and offline build script are present.
 The bundle format, offline validator, composer, archive intake and native
-installer are available for offline setup. Live installation and enrollment,
-the offline fixture builder and the production adapter remain pending.
+installer and fixture builder are available for offline setup. Live
+installation, real fixture pins, enrollment and the production adapter remain pending.
 The local adapter stays non-default until M1-P05.
 
 ## Approved choices (2026-11-26)
@@ -63,8 +63,8 @@ selection. The caller owns disposal of that directory. Preparation uses no
 elevated privileges. Independent authenticity review and approved installation
 remain separate phases under D1.
 
-Planned `make-fixture-rootfs.sh` consumes explicitly selected trusted installed
-inputs and stays offline. Worker launch, recovery and ordinary project runs may
+The [fixture builder](#build-an-offline-fixture-rootfs) consumes explicitly
+selected trusted installed inputs. Worker launch, recovery and ordinary project runs may
 not download, compile, install dependencies or silently select another version.
 Install versions side-by-side; selection is explicit, old referenced bundles stay
 available for recovery, and interrupted/failed setup never admits a partial bundle.
@@ -198,6 +198,52 @@ attempt, retain the state and stop for operator investigation. Preserve
 the version is absent, retry `publish` with the original preparation receipt.
 Enrollment requires separate approval even after successful publication or
 recovery.
+
+### Build an offline fixture rootfs
+
+Run the executable script from a trusted, sanitized operator environment
+and kit checkout with a reviewed absolute path to the host Node executable.
+Use unprivileged Linux x86_64 and an
+operator-owned, mode-`0700` output parent outside the installation and target
+checkout. The install parent, output parent and installed pin record use
+canonical absolute paths with no symlink components. Use an operator-owned,
+single-link regular lock file at mode `0600`. Keep both parents and the
+installed inputs under exclusive operator control during the build.
+
+```bash
+/usr/bin/env -i ./sandbox/local/make-fixture-rootfs.sh \
+  "$trusted_node" "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$installed_fixture_lock" "$reviewed_fixture_lock_sha256" "$private_output_parent"
+```
+
+The script starts the host Node process with an empty environment and uses only
+the kit's offline tooling. The inputs are the exact installed version,
+its matching durable native installer records, and an explicitly selected
+trusted installed copy of `fixture-assets.lock.json`. Take the manifest
+digest from the reviewed toolchain selection and the lock digest from the
+independent fixture review. The checked-in lock has an empty selection
+pending measurement and review of the real assets. The [fixture format](bundle-format.md#offline-fixture-rootfs)
+defines the pin fields and inventory digest.
+
+The builder checks the installed directory identity and complete schema-1
+inventory, then copies every reviewed `guest/` file with the prefix removed and
+the declared mode preserved. The result includes the pinned Node executable,
+loader, libraries, shell, utilities, helper and import closure, and any
+reviewed prebuilt dependencies and locks. Host files and install records stay
+outside the fixture. The fixture workflow reads no project or credential
+sources and runs no Git, network or provisioning commands. Review the guest
+inventory for closure and for the absence of credentials and Git tools.
+
+Success is one JSON line with `directory` and the pinned `selection`. Only
+accept that record from a successful invocation. The path names a fresh
+`rootfs` under a private output sibling and belongs to the caller. Validation
+of the staged tree precedes the final rename and receipt. Handled interruptions
+or refusals remove the private candidate when it remains at its original name.
+A hard exit or unexpected substitution may leave residue without a completion
+record. Never adopt a directory by discovery.
+
+The focused tests exercise the builder from a disposable native installation.
+See the [synthetic fixture evidence](../../docs/engineering-plan/evidence/M1-P03.md#s3-offline-fixture-evidence).
 
 ## S2 compiler and reproducible build
 
@@ -368,7 +414,7 @@ Authoritative strict paths/acceptance are in
 | --- | --- | --- |
 | S1 | Optional localLauncher parser/types/resolver selection and refusal/digest tests | **Implemented** with Node tooling; no Rust/asset prerequisite |
 | S2 | Rust crate/build inputs/fixed argv-FD-status ABI and real placement/FD/owner-loss proofs | Locked build and six real native canaries passed on the development host. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s2-merge-review-verification-2026-11-27). |
-| S3 | Bundle format/provenance/approval/install separation and offline fixture | Offline tooling implemented. D1 first-phase inventories matched. Final release evidence, live installation, enrollment and fixture remain pending. |
+| S3 | Bundle format/provenance/approval/install separation and offline fixture | Offline tools and fixture builder exercised with synthetic assets. D1 first-phase inventories matched for the earlier composer. Real fixture pins and qualification, final release evidence, live installation and enrollment remain pending. |
 | S4 | Full scan/writer exclusion/durable seal/private candidate-ref recovery | Pure inventory/delta preparation only |
 | S5 | local.ts public lease wiring, in-namespace checks and real conformance | Not implemented; not certified |
 
@@ -390,7 +436,9 @@ Future required real lane, **not runnable until its files/assets/prerequisites
 exist**:
 
 ```bash
-bash sandbox/local/make-fixture-rootfs.sh
+/usr/bin/env -i ./sandbox/local/make-fixture-rootfs.sh \
+  "$trusted_node" "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
+  "$installed_fixture_lock" "$reviewed_fixture_lock_sha256" "$private_output_parent"
 KIT_TEST_BACKEND=local npm test -- test/sandbox-conformance.test.ts
 ```
 

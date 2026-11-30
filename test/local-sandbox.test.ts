@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import archiveFs from "node:fs";
 import { createHash } from "node:crypto";
-import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, rename, symlink, writeFile, rm, utimes } from "node:fs/promises";
+import { chmod, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, symlink, writeFile, rm, utimes } from "node:fs/promises";
 import stagingFs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1193,6 +1193,70 @@ describe.skipIf(unsupportedSetupTestHost)("offline toolchain composer", () => {
 	});
 });
 
+const fixtureBuilder = fileURLToPath(new URL("../sandbox/local/make-fixture-rootfs.sh", import.meta.url));
+
+function fixtureBundle() {
+	const { manifest, assets } = testBundle();
+	const nodes = new Map([
+		["guest/bin/node", "guest/opt/kit/bin/node"],
+		["guest/opt/helper/main.js", "guest/opt/kit/helper/main.js"],
+		["guest/opt/helper/support.js", "guest/opt/kit/helper/support.js"],
+	]);
+	const lockfile = "guest/opt/kit/package-lock.json";
+	const dependency = "guest/opt/kit/node_modules/test/index.js";
+	const files = [
+		...manifest.files.map((file) => ({ ...file, path: nodes.get(file.path) ?? file.path })),
+		{ path: lockfile, role: "lockfile", mode: 0o644, source: "test-source" },
+		{ path: dependency, role: "dependency", mode: 0o644, source: "test-source", lockfile },
+	].sort((a, b) => a.path < b.path ? -1 : 1);
+	const observations = [
+		...assets.map((asset) => ({ ...asset, path: nodes.get(asset.path) ?? asset.path })),
+		...[
+			{ path: lockfile, bytes: Buffer.from('{"synthetic":true}\n') },
+			{ path: dependency, bytes: Buffer.from("synthetic prebuilt dependency\n") },
+		].map((asset) => ({ ...asset, kind: "file" as const, mode: 0o644 })),
+	];
+	const bytes = bundleBytes({
+		...manifest,
+		files: files.map((file) => {
+			const asset = observations.find(({ path }) => path === file.path)!;
+			return { ...file, size: asset.bytes.length, sha256: bundleSha256(asset.bytes) };
+		}),
+	});
+	return { bytes, assets: observations, selection: { bundleVersion: manifest.bundleVersion, manifestSha256: bundleSha256(bytes) } };
+}
+
+function expectedFixtureInventory(assets: ReturnType<typeof fixtureBundle>["assets"]) {
+	const directories = new Set(["."]);
+	const rows = assets.filter(({ path }) => path.startsWith("guest/")).map(({ path, mode, bytes }) => {
+		const name = path.slice("guest/".length);
+		for (let parent = dirname(name); parent !== "."; parent = dirname(parent)) directories.add(parent);
+		return [name, mode, bytes.length, bundleSha256(bytes)];
+	});
+	return [...rows, ...Array.from(directories, (name) => [name, 0o700])]
+		.sort(([a], [b]) => a! < b! ? -1 : 1);
+}
+
+async function observeFixture(root: string) {
+	const rows: Array<[string, number, ...([] | [number, string])]> = [];
+	async function visit(name: string) {
+		const path = join(root, name);
+		const stat = await lstat(path);
+		const mode = stat.mode & 0o7777;
+		if (stat.isDirectory()) {
+			rows.push([name, mode]);
+			for (const child of await readdir(path)) await visit(join(name, child));
+		} else {
+			expect(stat.isFile()).toBe(true);
+			expect(stat.nlink).toBe(1);
+			const bytes = await readFile(path);
+			rows.push([name, mode, bytes.length, bundleSha256(bytes)]);
+		}
+	}
+	await visit(".");
+	return rows.sort(([a], [b]) => a < b ? -1 : 1);
+}
+
 const publisherCompiler = "/usr/bin/x86_64-linux-gnu-gcc-11";
 const publisherSource = fileURLToPath(new URL("../sandbox/local/install-toolchain.c", import.meta.url));
 const publisherPrerequisites = [publisherCompiler, "/usr/include/openssl/evp.h", "/usr/lib/x86_64-linux-gnu/libcrypto.so"];
@@ -1238,9 +1302,9 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 		parent: string; stage: string; selection: ReturnType<typeof archiveBundle>["selection"];
 		receipt: string; command: (args: string[], fault?: string, env?: NodeJS.ProcessEnv) => ReturnType<typeof spawnSync<string>>;
 		argumentsFor: (command: string) => string[];
-	}) => Promise<void>) {
+	}) => Promise<void>, bundle: Pick<ReturnType<typeof archiveBundle>, "bytes" | "assets" | "selection"> = archiveBundle()) {
 		const parent = await mkdtemp("/tmp/kit-install-test-destination-");
-		const { bytes, assets, selection } = archiveBundle();
+		const { bytes, assets, selection } = bundle;
 		const result = await prepareLocalBundle(bytes, assets, selection);
 		try {
 			const receipt = join(parent, "wrapper-receipt.json");
@@ -1260,6 +1324,223 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 			await rm(result.directory, { recursive: true, force: true });
 		}
 	}
+
+	type Fixture = {
+		parent: string; output: string; lock: string; assets: ReturnType<typeof fixtureBundle>["assets"];
+		pins: { schemaVersion: number; selection: { bundleVersion: string; manifestSha256: string; nodeVersion: string; inventorySha256: string } };
+		build: (out?: string, options?: { lockDigest?: string; manifestDigest?: string; preload?: string }) => ReturnType<typeof spawnSync<string>>;
+	};
+
+	async function withFixture(run: (fixture: Fixture) => Promise<void>, bundle = fixtureBundle()) {
+		await withPublisher(async ({ parent, selection, argumentsFor, command }) => {
+			const installed = command(argumentsFor("publish"));
+			expect(installed.status, installed.stderr).toBe(0);
+			const lock = join(parent, "fixture-assets.lock.json");
+			const pins = { schemaVersion: 1, selection: {
+				...selection, nodeVersion: "0.0.1", inventorySha256: bundleSha256(bundleBytes(expectedFixtureInventory(bundle.assets))),
+			} };
+			const pinBytes = bundleBytes(pins);
+			await writeFile(lock, pinBytes, { mode: 0o600 });
+			const output = await mkdtemp("/tmp/kit-fixture-test-output-");
+			try {
+				await run({ parent, output, lock, assets: bundle.assets, pins, build: (out = output, options = {}) => {
+					const digest = options.manifestDigest ?? selection.manifestSha256;
+					const lockDigest = options.lockDigest ?? bundleSha256(pinBytes);
+					const processOptions = {
+						cwd: out, encoding: "utf8" as const, timeout: 15_000,
+						env: { PATH: "/no-tools", NODE_OPTIONS: "--invalid-option", BASH_ENV: "/wrong", KIT_FIXTURE: "/wrong" },
+					};
+					if (options.preload) {
+						// Use a reviewed-tool stand-in to inject faults after a real staged write.
+						const source = fileURLToPath(new URL("../sandbox/local/compose-toolchain.ts", import.meta.url));
+						const preload = "data:text/javascript;base64," + Buffer.from(options.preload).toString("base64");
+						return spawnSync(node, ["--import", preload, source, "fixture-rootfs", "--install", parent,
+							"--version", selection.bundleVersion, "--digest", digest, "--lock", lock,
+							"--lock-digest", lockDigest, "--output-parent", out], { ...processOptions, env: { LC_ALL: "C" } });
+					}
+					return spawnSync(fixtureBuilder, [node, parent, selection.bundleVersion, digest, lock, lockDigest, out], processOptions);
+				} });
+			} finally {
+				await rm(output, { recursive: true, force: true });
+			}
+		}, bundle);
+	}
+
+	async function expectFixtureRefusal(output: string, result: ReturnType<Fixture["build"]>, diagnostic: RegExp) {
+		expect(result.status, result.stderr || result.error?.message).toBe(1);
+		expect(result.stdout).toBe("");
+		expect(result.stderr).toMatch(diagnostic);
+		expect(await readdir(output)).toEqual([]);
+	}
+
+	it("builds two independent identical rootfs inventories from an installed synthetic closure", async () => {
+		await withFixture(async ({ output, assets, pins, build }) => {
+			const builds = [];
+			for (const run of ["one", "two"]) {
+				const out = join(output, run);
+				await mkdir(out, { mode: 0o700 });
+				const built = build(out);
+				expect(built.status, built.stderr || built.error?.message).toBe(0);
+				expect(built.stderr).toBe("");
+				const result = JSON.parse(built.stdout);
+				expect(result).toEqual({ directory: expect.stringContaining(out + "/.fixture-"), selection: pins.selection });
+				expect(await observeFixture(result.directory)).toEqual(expectedFixtureInventory(assets));
+				for (const asset of assets.filter(({ path }) => path.startsWith("guest/"))) {
+					expect(await readFile(join(result.directory, asset.path.slice(6)))).toEqual(asset.bytes);
+				}
+				builds.push(result.directory);
+			}
+			expect(builds[0]).not.toBe(builds[1]);
+		});
+	});
+
+	it("refuses missing, unreviewed and mismatched fixture pins", async () => {
+		await withFixture(async ({ output, lock, pins, build }) => {
+			const wrong = "0".repeat(64);
+			await expectFixtureRefusal(output, build(output, { lockDigest: wrong }), /lock digest mismatch/);
+			await expectFixtureRefusal(output, build(output, { manifestDigest: wrong }), /mismatched fixture asset pins/);
+			await rm(lock);
+			await expectFixtureRefusal(output, build(), /ENOENT/);
+			for (const [selection, diagnostic] of [
+				[null, /missing reviewed fixture asset pins/],
+				[{ ...pins.selection, inventorySha256: wrong }, /inventory pin mismatch/],
+				[{ ...pins.selection, nodeVersion: "0.0.2" }, /pinned guest Node version/],
+				[{ ...pins.selection, nodeVersion: undefined }, /invalid or mismatched fixture asset pins/],
+			] as const) {
+				const bytes = bundleBytes({ ...pins, selection });
+				await writeFile(lock, bytes, { mode: 0o600 });
+				await expectFixtureRefusal(output, build(output, { lockDigest: bundleSha256(bytes) }), diagnostic);
+			}
+		});
+	});
+
+	it("refuses unpublished, changed and substituted installations", async () => {
+		await withFixture(async ({ parent, output, pins: { selection }, build }) => {
+			const installed = join(parent, selection.bundleVersion);
+			const receipt = join(parent, ".install-" + selection.bundleVersion, "receipt.json");
+			await rename(receipt, receipt + ".held");
+			await expectFixtureRefusal(output, build(), /ENOENT/);
+			await rename(receipt + ".held", receipt);
+			const attempt = join(dirname(receipt), "attempt.json");
+			await rename(attempt, attempt + ".held");
+			await writeFile(attempt, "{}\n", { mode: 0o600 });
+			await expectFixtureRefusal(output, build(), /inconsistent durable install records/);
+			await rename(attempt + ".held", attempt);
+
+			const lockfile = join(installed, "guest/opt/kit/package-lock.json");
+			const original = await readFile(lockfile);
+			await writeFile(lockfile, Buffer.alloc(original.length, 0x78));
+			await expectFixtureRefusal(output, build(), /SHA-256 mismatch/);
+			await writeFile(lockfile, original);
+			await chmod(lockfile, 0o755);
+			await expectFixtureRefusal(output, build(), /mode/);
+			await chmod(lockfile, 0o644);
+			await rename(lockfile, lockfile + ".held");
+			await symlink(lockfile + ".held", lockfile);
+			await expectFixtureRefusal(output, build(), /unsupported tree entry/);
+			await rm(lockfile);
+			await link(lockfile + ".held", lockfile);
+			await expectFixtureRefusal(output, build(), /single-link/);
+			await rm(lockfile);
+			await rename(lockfile + ".held", lockfile);
+
+			await rename(installed, installed + ".held");
+			await cp(installed + ".held", installed, { recursive: true });
+			await expectFixtureRefusal(output, build(), /receipt does not match/);
+		});
+	});
+
+	it.each([
+		{ path: "guest/bin/git", role: "utility", mode: 0o755, diagnostic: /Git tools are excluded/ },
+		{ path: "guest/home/worker/.ssh/id_ed25519", role: "rootfs", mode: 0o644, diagnostic: /credential paths are excluded/ },
+	])("refuses a reviewed bundle that includes $path", async ({ path, role, mode, diagnostic }) => {
+		const bundle = fixtureBundle();
+		const bytes = Buffer.from("synthetic excluded payload");
+		const manifest = JSON.parse(bundle.bytes.toString());
+		manifest.files.push({ path, role, mode, size: bytes.length, sha256: bundleSha256(bytes), source: "test-source" });
+		manifest.files.sort((a: { path: string }, b: { path: string }) => a.path < b.path ? -1 : 1);
+		bundle.assets.push({ path, kind: "file", mode, bytes });
+		bundle.bytes = bundleBytes(manifest);
+		bundle.selection.manifestSha256 = bundleSha256(bundle.bytes);
+		await withFixture(async ({ output, build }) => {
+			await expectFixtureRefusal(output, build(), diagnostic);
+		}, bundle);
+	});
+
+	it("withholds the rootfs on staged corruption or interruption and permits a fresh retry", async () => {
+		await withFixture(async ({ output, build }) => {
+			const afterFirstWrite = (action: string) => `
+				import fs from "node:fs";
+				import { syncBuiltinESMExports } from "node:module";
+				const write = fs.writeSync;
+				let injected = false;
+				fs.writeSync = (fd, bytes, ...args) => {
+					const written = write(fd, bytes, ...args);
+					if (fd > 2 && !injected && fs.readlinkSync("/proc/self/fd/" + fd).includes("/.fixture-")) {
+						injected = true;
+						${action}
+					}
+					return written;
+				};
+				syncBuiltinESMExports();
+			`;
+			for (const signal of ["SIGINT", "SIGTERM"]) {
+				const preload = afterFirstWrite(`process.kill(process.pid, "${signal}");`);
+				await expectFixtureRefusal(output, build(output, { preload }), new RegExp("interrupted by " + signal));
+			}
+			const corrupt = afterFirstWrite("write(fd, Buffer.from('!'), 0, 1, 0);");
+			await expectFixtureRefusal(output, build(output, { preload: corrupt }), /staged fixture entry differs/);
+
+			const killed = build(output, { preload: afterFirstWrite('process.kill(process.pid, "SIGKILL");') });
+			expect(killed.signal).toBe("SIGKILL");
+			expect(killed.stdout).toBe("");
+			const residue = await readdir(output);
+			expect(residue).toHaveLength(1);
+			expect(residue[0]).toMatch(/^\.fixture-/);
+			expect(await readdir(join(output, residue[0]!))).toEqual(["guest"]);
+			const retry = build();
+			expect(retry.status, retry.stderr).toBe(0);
+			expect(JSON.parse(retry.stdout).directory).not.toContain(residue[0]!);
+		});
+	});
+
+	it("preserves a foreign directory substituted at the private staging name", async () => {
+		await withFixture(async ({ output, build }) => {
+			const preload = `
+				import fs from "node:fs";
+				import { syncBuiltinESMExports } from "node:module";
+				const mkdir = fs.mkdtempSync;
+				fs.mkdtempSync = (...args) => {
+					const stage = mkdir(...args);
+					const open = fs.openSync;
+					fs.openSync = (path, ...flags) => {
+						const fd = open(path, ...flags);
+						if (path === stage) {
+							fs.openSync = open;
+							syncBuiltinESMExports();
+							fs.renameSync(stage, stage + "-original");
+							fs.mkdirSync(stage, { mode: 0o700 });
+							fs.writeFileSync(stage + "/sentinel", "foreign");
+						}
+						return fd;
+					};
+					syncBuiltinESMExports();
+					return stage;
+				};
+				syncBuiltinESMExports();
+			`;
+			const result = build(output, { preload });
+			expect(result.status, result.stderr).toBe(1);
+			expect(result.stdout).toBe("");
+			expect(result.stderr).toMatch(/stage was substituted/);
+			const names = await readdir(output);
+			expect(names).toHaveLength(2);
+			const foreign = names.find((name) => !name.endsWith("-original"))!;
+			expect(await readdir(join(output, foreign))).toEqual(["sentinel"]);
+			expect(await readFile(join(output, foreign, "sentinel"), "utf8")).toBe("foreign");
+			expect(await readdir(join(output, foreign + "-original"))).toEqual(["guest"]);
+		});
+	});
 
 	it("preserves occupied files, directories and symlinks and refuses a substituted stage", async () => {
 		await withPublisher(async ({ parent, stage, selection, argumentsFor, command }) => {

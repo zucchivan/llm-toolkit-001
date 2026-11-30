@@ -188,3 +188,43 @@ destinations, commands, privileges and profile changes for review before
 any host setup. Keep installed versions side by side, select a version
 explicitly and retain old versions for recovery. See the
 [setup contract](README.md) for the separate preparation and install phases.
+
+## Offline fixture rootfs
+
+The fixture pin record is canonical JSON under the same key ordering and
+final LF rules as the manifest. The root has `schemaVersion` equal to 1 and a
+`selection` object with exactly four fields.
+
+| Field | Reviewed value |
+| --- | --- |
+| `bundleVersion` | Exact installed schema-1 bundle version. |
+| `manifestSha256` | SHA-256 of the canonical bundle manifest. It must match the independently selected toolchain digest. |
+| `nodeVersion` | Exact decimal Node release, without a leading `v`. The manifest source for the guest Node record must declare that release, optionally with a leading `v`. |
+| `inventorySha256` | SHA-256 of the fixture inventory bytes defined below. |
+
+An empty `selection` encoded as `null` records that no pins have been
+enrolled. The operator supplies the trusted installed record's reviewed SHA-256
+separately. The builder checks the complete installed inventory and binds the
+native receipt to the selected install parent and directory creation identity.
+Preparation stages and copied installations cannot stand in for that directory.
+
+The fixture contains the complete reviewed guest inventory laid out under
+`/` with only the `guest/` prefix stripped. The Node and helper roles must be
+at `/opt/kit/bin/node` and `/opt/kit/helper/main.js`. Loader and library paths
+retain their reviewed guest layout. Include the reviewed shell, utilities,
+rootfs files, helper imports through the kit engine and all selected prebuilt
+dependencies and lockfiles. Directories, including the fixture root, have
+mode `0700`. Regular files retain their manifest modes. Supply only reviewed
+guest payloads free of credentials and Git tools. The builder also refuses
+executable Git names, `git-core` paths and conventional credential paths
+such as `.ssh`, `.git-credentials` and `.npmrc`.
+
+The fixture inventory is one compact JSON array followed by one LF. Use
+`[path,mode]` for directories including `[".",448]` for the root, and
+`[path,mode,size,sha256]` for files. Paths are root-relative and sorted by
+ascending ASCII order. Modes and sizes are decimal integers and digests are
+lowercase hex. The inventory covers paths, file kinds, modes and content.
+Filesystem identities and timestamps do not enter the digest. The builder
+measures the staged result against this exact inventory before returning it.
+Runtime behavior and the sufficiency of its closure are verified in the
+separate real conformance lane.
