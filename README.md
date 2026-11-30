@@ -30,7 +30,7 @@ Each project sets a provider and model for three jobs in `.orch/config.toml`.
 | `[roles.implementer]` | `openai` | `gpt-6-luna` |
 | `[roles.verifier]` | `openai` | `gpt-6-sol` |
 
-OpenAI also offers GPT-6.2 Sol (`gpt-6.2-sol`). The kit’s pinned provider catalog (pi-ai 1.5.0) includes GPT-6 Sol and does not yet list 6.2 Sol for the providers wired into the CLI. [OpenAI model details](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+OpenAI also offers GPT-6.2 Sol (`gpt-6.2-sol`). Check the installed kit’s provider catalog for availability before selecting it. [OpenAI model details](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
 
 **Planned for M2.** New projects will start routine coding on the cheaper implementer. The proposed policy calls on the planner’s more capable model in the following cases.
 

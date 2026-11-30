@@ -19,7 +19,7 @@ import type { HandoffDocValue, RouterDocValue, RouterTask, RunStatusDocValue, Wa
 import { flushStated } from "./harness.ts";
 import type { ProjectPaths, ReportRow, StatusPayloads } from "./harness.ts";
 import type { Session, Draft } from "./kit.ts";
-import type { Draft as ChordDraft } from "@earendil-works/chord";
+import type { Draft as ChordDraft } from "@earendil-works/chord/delta";
 
 export interface SessionState {
 	router: RouterDocValue;

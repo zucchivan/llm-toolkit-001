@@ -41,7 +41,7 @@ export function demoConfigToml(): string {
 	return `# demo mode: every conversation replays on the kit's faux provider —
 # zero API keys; the UI's spawned CLI jobs inherit KIT_FAUX*/KIT_FAUX_SCRIPT.
 [engine]
-piDurable = "1.5.0"
+piDurable = "1.6.1"
 maxTurns = 12
 retryLimit = 2
 
