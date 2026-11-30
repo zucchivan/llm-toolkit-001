@@ -11,6 +11,11 @@ in sync. The UI follows `ui/PRD.md` milestones; the kit's seam it consumes is
 - Keep the shared receipt labels browser-safe so the production client builds
   without loading the CLI's SQLite implementation.
 
+## Unreleased — jsdom 31
+
+- Run component tests on jsdom 31. Full development installs require Node
+  22.22.2+ on 22.x, 24.15.0+ on 24.x, or Node 26 and above.
+
 ## Unreleased — M1-P01 packet-close follow-up
 
 - Detached jobs bind the full launch through host-supplied arguments before
