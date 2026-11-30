@@ -664,7 +664,9 @@ router, no state library. Charts are hand-rolled SVG. Icons are inline SVG.
 Compatibility: `llm-toolkit-001-ui` declares a compatible kit range; the UI
 requires `readout.seam === 1`. Against an older kit without the seam, it runs
 in a degraded mode: live task/wave is unknown and per-task diffs are absent,
-with a visible warning. Node >= 22.19, same as the kit.
+with a visible warning. The built UI runs on Node >= 22.19, same as the kit.
+Installing UI development dependencies and testing with jsdom 31 requires Node
+22.22.2+ on 22.x, 24.15.0+ on 24.x, or Node 26 and above.
 
 ## 15. Testing and acceptance
 
