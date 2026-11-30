@@ -233,6 +233,7 @@ describe.skipIf(!FAUX)("real CLI e2e (KIT_FAUX=1)", () => {
 		const todoIds = planned.readout.tasks.filter((t) => t.status === "todo").map((t) => t.id).sort();
 		const run = await postAction(base, cookie, { kind: "run", approve: true, revision, tasks: todoIds }, headers);
 		expect(run.status).toBe(202);
+		const { jobId: runJobId } = (await run.json()) as { jobId: string };
 
 		try {
 		// Wait INSIDE list-parse's wave (the 3s slow-gate window): a 200 with real
@@ -291,6 +292,8 @@ describe.skipIf(!FAUX)("real CLI e2e (KIT_FAUX=1)", () => {
 		const final = await waitFor(() => readOnce(root), (s) => s.readout.tasks.every((t) => t.status === "done" || t.status === "quarantined"), 240_000);
 		expect(final.readout.tasks.filter((t) => t.diff).length).toBeGreaterThanOrEqual(3);
 		expect((await stat(join(root, ".orch", "artifacts", final.readout.tasks.find((t) => t.id === "list-parse")!.diff!.patch!))).size).toBeGreaterThan(0);
+		// The next test reuses this project and assumes no UI job owns Stop.
+		await waitFor(() => recordOf(root, runJobId), (job) => job?.status === "exited", 10_000);
 	});
 
 	it("attached stop refused: an unverifiable holder is answered with the reason and signal NOTHING (§7.2.1)", async () => {
