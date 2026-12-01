@@ -4,6 +4,10 @@ Manual semver discipline: keep `package.json` version and the newest section
 in sync. The UI follows `ui/PRD.md` milestones; the kit's seam it consumes is
 `ui/PRD.md` Appendix A.
 
+## Unreleased — TypeScript 6
+
+- Update the UI compiler to TypeScript 6, which is supported by svelte-check.
+
 ## Unreleased — Vite 8
 
 - Pair Vite 8 with version 7 of the Svelte Vite plugin for builds and tests.
