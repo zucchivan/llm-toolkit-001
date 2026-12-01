@@ -899,12 +899,13 @@ config/env, `KIT_*` or argv.
 
 ## P03 local preparation and approved Rust/bundle extension
 
-**Not a production sandbox.** Existing `src/sandbox/lease-lifecycle.ts` owns the
-preparatory durable journal/fence/reopen interface; interrupted `fencing` retries
-kill/empty observation, and `fenced` reconciliation/import admission require a
-fresh population check and durably block uncertainty. UUID-child/schema/receipt
-checks do not yet establish complete cgroup identity/ownership or writer exclusion.
-`src/sandbox/manifest.ts` exports `scanProjectionManifest(root, leaseId, limits?)`.
+`src/sandbox/lease-lifecycle.ts` owns the durable journal, fence and reopen
+interface. Interrupted `fencing` retries kill and empty-population observation.
+Candidate publication takes the lease owner lock and requires fresh revocation
+and an empty-cgroup check before scanning an unsealed projection. S5 supplies
+the production launcher and pinned cgroup descriptors.
+`src/sandbox/manifest.ts` exports
+`scanProjectionManifest(root, leaseId, limits?, scratch?)`.
 On Linux it scans the entire private projection via bounded descriptor-relative,
 no-follow reads and returns an in-memory lease-bound inventory with canonical Git
 modes, file bytes and digests. The caller must fence the lease and exclude
@@ -942,13 +943,14 @@ and emits the canonical bundle. The native installer publishes a fresh version
 and recovers its receipt. Live installation and enrollment remain subject to
 D1 review of exact inputs, commands, paths and profile edits.
 
-The selected P03 result seam is immutable Git objects plus the existing private
-`refs/kit/<planRevision>/tasks/<taskId>/leases/<leaseId>/candidate` create-only CAS,
-with recorded destination/result/seal bindings and receipt-loss reconciliation.
-Git ref publication and journal writes are not one atomic transaction. No change
-to accepted integration refs or delivery ownership. The standalone projection
-scanner is implemented. Writer exclusion, durable sealing and CAS/receipt
-integration still need implementation and proof.
+In S4, `LeaseLifecycle.prepareCandidate` verifies a host-materialized projection
+against the immutable base and binds it to the checkpointed workspace UUID,
+controls and destination. `publishCandidate` checks the whole delta, durably
+seals the complete projected file set and records a create-only transaction for
+`refs/kit/<planRevision>/tasks/<taskId>/leases/<leaseId>/candidate`. On reopen,
+it uses the original bindings and retained bytes. Recovery requires a settled
+Git transaction and durable success evidence before it accepts a matching direct
+ref. The engine retains ownership of integration refs and delivery.
 See [P03 slices S1–S5](engineering-plan/M1.md#p03-rust-launcher-and-versioned-bundle-amendment-operator-approved-2026-11-26)
 and [local operator status](../sandbox/local/README.md).
 

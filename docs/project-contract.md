@@ -536,10 +536,11 @@ P04/P05 cutover remains separately gated on real conformance and packet review.
 - Install versions side-by-side, change selection explicitly, retain versions
   referenced by recovery, and never silently update/overwrite/delete them.
   `init` and project config cannot select, install or upgrade trusted tools.
-- Host-fenced results use a complete no-follow projection scan and retained durable
-  seal before import. Reuse the private lease candidate ref with create-only CAS
-  and crash-reconciled receipts; Git and journal are not atomically committed
-  together. No operator-checkout mutation or change of engine delivery ownership.
+- S4 uses a complete no-follow projection scan and retains a durable seal before
+  import. A create-only Git transaction publishes the private lease candidate
+  ref. Receipt recovery verifies the original seal, matching direct ref and
+  journaled Git success. The engine retains delivery ownership, and the
+  operator checkout stays intact. [Result publication and recovery](../sandbox/local/README.md#result-publication-contract)
 
 S2 adds the standalone pinned build and verifies the launcher with synthetic
 probes on a Linux development host. S3 provides offline composition, archive
