@@ -39,55 +39,71 @@ export async function scanProjectionManifest(root: string, leaseId: string, limi
 	const maxFileBytes = boundedLimit(limits.maxFileBytes, MANIFEST_MAX_FILE_BYTES);
 	let remainingBytes = boundedLimit(limits.maxTotalBytes, MANIFEST_MAX_TOTAL_BYTES);
 	const files: SealedFile[] = [];
-	const pendingDirectories = [""];
-	let nextDirectory: SafeDirectory | undefined;
-
-	while (nextDirectory || pendingDirectories.length > 0) {
-		const directory: SafeDirectory = nextDirectory ??
-			requireProjectionRead(await openSafeDirectory({ root, path: pendingDirectories.pop()! }));
-		nextDirectory = undefined;
-		try {
-			const entries = requireProjectionRead(await directory.list({ maxEntries: remainingEntries }));
-			remainingEntries -= entries.length;
-			const names = new Set<string>();
-			let firstChild: string | undefined;
-			for (const { name, kind } of entries) {
-				const path = directory.path ? `${directory.path}/${name}` : name;
-				assertManifestPath(path);
-				const lower = name.toLowerCase();
-				if (names.has(lower)) throw new Error("sealed manifest contains case-colliding paths");
-				names.add(lower);
-				if (kind === "directory") {
-					if (firstChild === undefined) firstChild = name;
-					else pendingDirectories.push(path);
-					continue;
-				}
-				if (kind !== "file") throw new Error(`projection entry is not a regular file or directory: ${path}`);
-				const file = requireProjectionRead(await directory.openFile(name));
-				try {
-					if (file.size > maxFileBytes) throw new Error("sealed manifest file size limit exceeded");
-					if (file.size > remainingBytes) throw new Error("sealed manifest total size limit exceeded");
-					const bytes = requireProjectionRead(await file.readBytes({
-						maxBytes: Math.min(maxFileBytes, remainingBytes),
-						requireUnchanged: true,
-					}));
-					remainingBytes -= bytes.byteLength;
-					// Git records the owner execute bit as a canonical regular-file mode.
-					const mode = file.mode & 0o100 ? 0o100755 : 0o100644;
-					const sha256 = createHash("sha256").update(bytes).digest("hex");
-					files.push(Object.freeze({ path, mode, bytes, sha256 }));
-				} finally {
-					await file.close();
-				}
+	// Queue siblings together so reopening a parent is paid once per batch.
+	const pending: { path: string; children: string[] }[] = [];
+	async function scanDirectory(directory: SafeDirectory): Promise<string[]> {
+		const entries = requireProjectionRead(await directory.list({ maxEntries: remainingEntries }));
+		remainingEntries -= entries.length;
+		const names = new Set<string>();
+		const children: string[] = [];
+		for (const { name, kind } of entries) {
+			const path = directory.path ? `${directory.path}/${name}` : name;
+			assertManifestPath(path);
+			const lower = name.toLowerCase();
+			if (names.has(lower)) throw new Error("sealed manifest contains case-colliding paths");
+			names.add(lower);
+			if (kind === "directory") {
+				children.push(name);
+				continue;
 			}
-			// Descend directly without retaining ancestors. Siblings can be
-			// reopened component by component because writers are excluded.
-			if (firstChild !== undefined) {
-				nextDirectory = requireProjectionRead(await directory.openDirectory(firstChild));
+			if (kind !== "file") throw new Error(`projection entry is not a regular file or directory: ${path}`);
+			const file = requireProjectionRead(await directory.openFile(name));
+			try {
+				if (file.size > maxFileBytes) throw new Error("sealed manifest file size limit exceeded");
+				if (file.size > remainingBytes) throw new Error("sealed manifest total size limit exceeded");
+				const bytes = requireProjectionRead(await file.readBytes({
+					maxBytes: Math.min(maxFileBytes, remainingBytes),
+					requireUnchanged: true,
+				}));
+				remainingBytes -= bytes.byteLength;
+				// Git records the owner execute bit as a canonical regular-file mode.
+				const mode = file.mode & 0o100 ? 0o100755 : 0o100644;
+				const sha256 = createHash("sha256").update(bytes).digest("hex");
+				files.push(Object.freeze({ path, mode, bytes, sha256 }));
+			} finally {
+				await file.close();
 			}
-		} finally {
-			await directory.close();
 		}
+		return children;
+	}
+
+	let parent: SafeDirectory = requireProjectionRead(await openSafeDirectory({ root, path: "" }));
+	try {
+		let children = await scanDirectory(parent);
+		while (children.length > 0 || pending.length > 0) {
+			if (children.length === 0) {
+				const batch = pending.pop()!;
+				await parent.close();
+				parent = requireProjectionRead(await openSafeDirectory({ root, path: batch.path }));
+				children = batch.children;
+			}
+
+			const child: SafeDirectory = requireProjectionRead(await parent.openDirectory(children.pop()!));
+			try {
+				const grandchildren = await scanDirectory(child);
+				if (children.length === 0) {
+					await parent.close();
+					parent = child;
+					children = grandchildren;
+				} else if (grandchildren.length > 0) {
+					pending.push({ path: child.path, children: grandchildren });
+				}
+			} finally {
+				if (child !== parent) await child.close();
+			}
+		}
+	} finally {
+		await parent.close();
 	}
 
 	files.sort((a, b) => comparePath(a.path, b.path));

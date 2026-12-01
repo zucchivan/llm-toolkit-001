@@ -115,10 +115,13 @@ describe.skipIf(process.platform !== "linux")("host projection scan", () => {
 		});
 	});
 
-	it("scans nested directories while keeping at most two directory handles open", async () => {
+	it("scans deep siblings without reopening each path from the root", async () => {
 		await withProjection(async (root) => {
-			const deepPath = Array.from({ length: 32 }, () => "a").join("/");
+			const deepPath = Array.from({ length: 32 }, () => "z").join("/");
 			await mkdir(join(root, deepPath), { recursive: true });
+			for (let index = 0; index < 64; index++) {
+				await mkdir(join(root, deepPath, `sibling-${index}`));
+			}
 			await mkdir(join(root, "sibling"));
 			await writeFile(join(root, deepPath, "leaf"), "");
 			await writeFile(join(root, "sibling", "leaf"), "");
@@ -144,7 +147,8 @@ describe.skipIf(process.platform !== "linux")("host projection scan", () => {
 				.mockImplementation(async (request) => countHandles(await openDirectory(request)));
 			try {
 				const result = await scanProjectionManifest(root, leaseId);
-				expect(result.files.map((file) => file.path)).toEqual([`${deepPath}/leaf`, "sibling/leaf"]);
+				expect(result.files.map((file) => file.path)).toEqual(["sibling/leaf", `${deepPath}/leaf`]);
+				expect(observer).toHaveBeenCalledTimes(2);
 				expect(peakOpenCount).toBeLessThanOrEqual(2);
 				expect(openCount).toBe(0);
 			} finally {
