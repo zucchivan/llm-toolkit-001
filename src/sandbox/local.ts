@@ -1,12 +1,12 @@
 /** Host-only S4 candidate staging and Git publication. Called under the lease owner lock. */
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { assertAdmissiblePath, createTaskControls, shouldProjectPath, type TaskControls, type TaskControlsInput } from "../engine/controls.ts";
-import { assertGitOid, diffTrees, gitBytes, gitText, readRef, readTreeEntries, resolveTree, runGit } from "../util/git-objects.ts";
+import { assertGitOid, diffTrees, gitBytes, gitText, readBlob, readTreeEntries, resolveTree, runGit } from "../util/git-objects.ts";
 import { openSafeFile } from "../util/safe-read.ts";
-import { assertManifestPath, scanProjectionManifest, type SealedManifest } from "./manifest.ts";
+import { assertManifestPath, MANIFEST_MAX_TOTAL_BYTES, scanProjectionManifest, type SealedManifest } from "./manifest.ts";
 
 export interface CandidateInput {
 	readonly planRevision: string;
@@ -31,28 +31,35 @@ export type CandidateBinding = { readonly digest: string; readonly projection: s
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const TASK_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const FSYNC = ["-c", "core.fsync=loose-object,reference", "-c", "core.fsyncMethod=fsync"];
+const ISOLATED_INDEX = ["-c", "core.splitIndex=false"];
 
 function digest(value: readonly unknown[]): string {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
 export async function candidatePlan(state: string, leaseId: string, input: CandidateInput) {
-	if (!UUID_V4.test(input.planRevision) || !TASK_ID.test(input.taskId)) throw new Error("invalid candidate ref identity");
+	const { planRevision, taskId } = input;
+	if (!UUID_V4.test(planRevision) || !TASK_ID.test(taskId)) throw new Error("invalid candidate ref identity");
 	const baseTree = assertGitOid(input.baseTree);
 	const scopeBaseTree = assertGitOid(input.scopeBaseTree);
 	const controls = createTaskControls(input.controls);
 	const root = controls.root;
+	if ((input.scratch?.length ?? 0) > 1000) throw new Error("too many projection scratch mounts");
 	const scratch = new Set((input.scratch ?? []).map((path) => {
 		assertManifestPath(path);
 		return path;
 	}).sort());
-	if (scratch.size > 1000) throw new Error("too many projection scratch mounts");
 	if (await realpath(root) !== root || await realpath(state) !== state) throw new Error("candidate roots must be canonical real paths");
 	const stateRelative = relative(root, state);
 	if (stateRelative === "" || (!isAbsolute(stateRelative) && !stateRelative.startsWith(`..${sep}`))) {
 		throw new Error("candidate state must be outside the target checkout");
 	}
 	if (await gitText(root, ["rev-parse", "--show-toplevel"]) !== root) throw new Error("candidate requires the exact Git checkout root");
+	// Git can spawn a fetch from otherwise read-only plumbing when an object
+	// is absent. S4 works with a complete local object store.
+	const promisor = await runGit(root, ["config", "--get-regexp", String.raw`^extensions\.partialclone$|^remote\..*\.promisor$`]);
+	if (promisor.code === 0) throw new Error("candidate import requires a complete Git repository without promisor configuration");
+	if (promisor.code !== 1 || promisor.stderr || promisor.signaledBy || promisor.timedOut) throw new Error("could not verify offline Git repository configuration");
 	const commonPath = await gitText(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 	const common = await realpath(commonPath);
 	const commonRelative = relative(common, state);
@@ -64,7 +71,7 @@ export async function candidatePlan(state: string, leaseId: string, input: Candi
 	// Older Git prints the unknown switch literally and only supports loose/packed refs.
 	const refFormat = reported === "--show-ref-format" ? "files" : reported;
 	if (refFormat !== "files" && refFormat !== "reftable") throw new Error("unsupported candidate Git ref format");
-	const ref = `refs/kit/${input.planRevision}/tasks/${input.taskId}/leases/${leaseId}/candidate`;
+	const ref = `refs/kit/${planRevision}/tasks/${taskId}/leases/${leaseId}/candidate`;
 	return { root, common, refFormat, state, leaseId, ref, baseTree, scopeBaseTree, controls, scratch,
 		projection: join(state, `${leaseId}.projection`),
 		seal: join(state, `${leaseId}.seal`),
@@ -151,7 +158,6 @@ export async function verifyCandidateProjection(plan: CandidatePlan): Promise<vo
 }
 
 async function refuseIgnoredOutputs(plan: CandidatePlan, added: readonly string[], workTree: string): Promise<void> {
-	if (added.length === 0) return;
 	const checked = await runGit(plan.root, [
 		"-c", "core.excludesFile=/dev/null", `--work-tree=${workTree}`,
 		"check-ignore", "--no-index", "--stdin", "-z",
@@ -159,6 +165,33 @@ async function refuseIgnoredOutputs(plan: CandidatePlan, added: readonly string[
 	if (checked.code === 1 && !checked.signaledBy && !checked.timedOut && !checked.overflowed) return;
 	if (checked.code === 0) throw new Error("candidate contains a new ignored output outside declared scratch");
 	throw new Error("could not check candidate ignore rules");
+}
+
+async function validateCandidateIgnores(plan: CandidatePlan, { added, entries }: ReturnType<typeof candidateChanges>): Promise<void> {
+	if (added.length === 0) return;
+	await refuseIgnoredOutputs(plan, added, plan.projection);
+	// A nested ignore rule can itself be edited. Evaluate the original rules
+	// too, using only the immutable base files relevant to these additions.
+	const relevant = new Set([".gitignore"]);
+	for (const path of added) {
+		for (const parent of pathPrefixes(path).slice(1)) relevant.add(`${parent}/.gitignore`);
+	}
+	const rules = entries.filter(({ path, mode }) => relevant.has(path) && (mode === "100644" || mode === "100755"));
+	if (rules.length === 0) return;
+	const directory = await mkdtemp(join(plan.state, "candidate-ignore-"));
+	try {
+		let remaining = MANIFEST_MAX_TOTAL_BYTES;
+		for (const { path, oid } of rules) {
+			assertManifestPath(path);
+			const bytes = await readBlob(plan.root, oid);
+			remaining -= bytes.length;
+			if (remaining < 0) throw new Error("candidate base ignore rules exceed the content limit");
+			const destination = join(directory, path);
+			await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+			await writeFile(destination, bytes, { flag: "wx", mode: 0o600 });
+		}
+		await refuseIgnoredOutputs(plan, added, directory);
+	} finally { await rm(directory, { recursive: true, force: true }); }
 }
 
 function sealDigest(binding: CandidateBinding, manifest: SealedManifest): string {
@@ -189,7 +222,7 @@ export async function stageCandidateSeal(plan: CandidatePlan, binding: Candidate
 	const base = await baseEntries(plan);
 	const manifest = await scanProjectionManifest(plan.projection, plan.leaseId, {}, plan.scratch);
 	const changes = candidateChanges(plan, manifest, base);
-	await refuseIgnoredOutputs(plan, changes.added, plan.projection);
+	await validateCandidateIgnores(plan, changes);
 	const tree = await writeCandidateTree(plan, changes);
 	const value = sealDigest(binding, manifest);
 	const temp = join(plan.state, `${plan.leaseId}.seal-${randomUUID()}`);
@@ -233,7 +266,12 @@ export async function buildCandidateTree(plan: CandidatePlan, manifest: SealedMa
 	return await writeCandidateTree(plan, candidateChanges(plan, manifest, await baseEntries(plan)));
 }
 
-async function writeCandidateTree(plan: CandidatePlan, { changes, entries }: Awaited<ReturnType<typeof candidateChanges>>): Promise<string> {
+async function writeCandidateTree(plan: CandidatePlan, { changes, entries }: ReturnType<typeof candidateChanges>): Promise<string> {
+	const objects = join(plan.common, "objects");
+	await directoryIdentity(objects);
+	for (const entry of await readdir(objects, { withFileTypes: true })) {
+		if (/^[a-f0-9]{2}$/.test(entry.name) && !entry.isDirectory()) throw new Error("unsafe candidate Git object directory");
+	}
 	const expected = new Map(entries.map(({ path, mode, oid }) => [path, { mode, oid }]));
 	for (const { path, mode, oid, bytes } of changes) {
 		if (mode === "0") expected.delete(path);
@@ -247,12 +285,12 @@ async function writeCandidateTree(plan: CandidatePlan, { changes, entries }: Awa
 	const env = { GIT_INDEX_FILE: index };
 	let tree: string;
 	try {
-		await gitBytes(plan.root, ["read-tree", plan.baseTree], { env });
+		await gitBytes(plan.root, [...ISOLATED_INDEX, "read-tree", plan.baseTree], { env });
 		if (changes.length) {
 			const input = Buffer.from(changes.map(({ path, mode, oid }) => `${mode} ${oid}\t${path}\0`).join(""));
-			await gitBytes(plan.root, ["update-index", "-z", "--index-info"], { env, input });
+			await gitBytes(plan.root, [...ISOLATED_INDEX, "update-index", "-z", "--index-info"], { env, input });
 		}
-		tree = assertGitOid(await gitText(plan.root, [...FSYNC, "write-tree"], { env }));
+		tree = assertGitOid(await gitText(plan.root, [...FSYNC, ...ISOLATED_INDEX, "write-tree"], { env }));
 	} finally {
 		await rm(index, { force: true });
 		await rm(`${index}.lock`, { force: true });
@@ -275,7 +313,6 @@ async function writeCandidateTree(plan: CandidatePlan, { changes, entries }: Awa
 	}
 	// Git syncs the object files before linking them into the fan-out. Flush
 	// those directory entries as well before issuing an import intent.
-	const objects = join(plan.common, "objects");
 	for (const entry of await readdir(objects, { withFileTypes: true })) {
 		if (/^[a-f0-9]{2}$/.test(entry.name)) await syncCandidateDirectory(join(objects, entry.name));
 	}
@@ -283,28 +320,59 @@ async function writeCandidateTree(plan: CandidatePlan, { changes, entries }: Awa
 	return tree;
 }
 
+async function candidateRefDirectories(plan: CandidatePlan): Promise<string[]> {
+	if (plan.refFormat === "reftable") {
+		const directory = join(plan.common, "reftable");
+		await directoryIdentity(directory);
+		return [plan.common, directory];
+	}
+	const directories = [plan.common];
+	for (const prefix of pathPrefixes(dirname(plan.ref)).reverse()) {
+		const directory = join(plan.common, prefix);
+		const info = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		});
+		if (!info) break;
+		if (!info.isDirectory()) throw new Error("unsafe candidate ref directory");
+		directories.push(directory);
+	}
+	return directories;
+}
+
 export async function readCandidateRef(plan: CandidatePlan): Promise<string | undefined> {
+	await candidateRefDirectories(plan);
+	const row = await gitText(plan.root, [
+		"for-each-ref", "--count=1", "--format=%(refname)%00%(objectname)%00%(symref)", plan.ref,
+	]);
+	if (row) {
+		const [name, oid, symbolic] = row.split("\0");
+		if (name !== plan.ref) throw new Error("candidate ref path is occupied");
+		if (symbolic) throw new Error("candidate destination is a symbolic ref");
+		if (symbolic !== "" || !oid) throw new Error("candidate ref observation failed");
+		return assertGitOid(oid);
+	}
+	// A dangling symref is omitted from for-each-ref. It still occupies the name.
 	const symbolic = await runGit(plan.root, ["symbolic-ref", "--quiet", plan.ref]);
 	if (symbolic.code === 0) throw new Error("candidate destination is a symbolic ref");
 	if (symbolic.code !== 1 || symbolic.signaledBy || symbolic.timedOut) throw new Error("candidate ref observation failed");
-	return await readRef(plan.root, plan.ref);
+	return undefined;
 }
 
-export async function createCandidateRef(plan: CandidatePlan, tree: string): Promise<void> {
-	await gitBytes(plan.root, [...FSYNC, "update-ref", "--no-deref", plan.ref, tree, "0".repeat(tree.length)]);
+/** False denotes an explicit Git rejection. A lost process status leaves an uncertain attempt. */
+export async function createCandidateRef(plan: CandidatePlan, tree: string): Promise<boolean> {
+	const outcome = await runGit(plan.root, [
+		...FSYNC, "-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref",
+		plan.ref, tree, "0".repeat(tree.length),
+	], { overflow: "refuse" });
+	if (outcome.refused) return false;
+	if (outcome.code === null || outcome.signaledBy || outcome.timedOut || outcome.overflowed) {
+		throw new Error("candidate ref create outcome is uncertain");
+	}
+	return outcome.code === 0;
 }
 
 /** Git fsyncs the ref contents. Persist the names installed by its rename before acknowledging them. */
 export async function syncCandidateRef(plan: CandidatePlan): Promise<void> {
-	if (plan.refFormat === "reftable") {
-		await syncCandidateDirectory(join(plan.common, "reftable"));
-	} else {
-		// A maintenance pack can move an observed direct ref to packed-refs.
-		for (const path of pathPrefixes(dirname(plan.ref))) {
-			await syncCandidateDirectory(join(plan.common, path)).catch((error: NodeJS.ErrnoException) => {
-				if (error.code !== "ENOENT") throw error;
-			});
-		}
-	}
-	await syncCandidateDirectory(plan.common);
+	for (const directory of (await candidateRefDirectories(plan)).reverse()) await syncCandidateDirectory(directory);
 }

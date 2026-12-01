@@ -47,7 +47,7 @@ const NEXT: Readonly<Record<LeasePhase, readonly LeasePhase[]>> = {
 	fenced: ["importing", "complete", "recovery-required"],
 	importing: ["imported", "recovery-required"],
 	imported: ["complete", "recovery-required"],
-	complete: [],
+	complete: ["recovery-required"],
 	"not-launched": [],
 	"recovery-required": [],
 };
@@ -57,13 +57,13 @@ export class LeaseLifecycle {
 	private constructor(private readonly root: string, private recordValue: LeaseRecord, private readonly cgroups: CgroupOps) {}
 	get record(): Readonly<LeaseRecord> { return Object.freeze(structuredClone(this.recordValue)); }
 
-	static async create(root: string, role: LeaseRole, cgroupPath: string, cgroups: CgroupOps = new LinuxCgroupOps()): Promise<LeaseLifecycle> {
-		if (!isRole(role) || !isCanonicalAbsolutePath(cgroupPath)) throw new Error("invalid lease intent");
+	/** A supplied ID is the already checkpointed host task workspace UUID. */
+	static async create(root: string, role: LeaseRole, cgroupPath: string, cgroups: CgroupOps = new LinuxCgroupOps(), id: string = randomUUID()): Promise<LeaseLifecycle> {
+		if (!isRole(role) || !isCanonicalAbsolutePath(cgroupPath) || !UUID_V4.test(id)) throw new Error("invalid lease intent");
 		await ensurePrivateDirectory(root);
-		const id = randomUUID();
 		const record: LeaseRecord = { version: 1, id, role, phase: "intent", sequence: 0, createdAt: Date.now(), cgroupPath: join(cgroupPath, `kit-${id}`) };
 		const file = join(root, `${id}.json`);
-		await persist(file, record);
+		await withLeaseOwner(id, () => persist(file, record, true));
 		return new LeaseLifecycle(root, record, cgroups);
 	}
 
@@ -145,20 +145,22 @@ export class LeaseLifecycle {
 			if (intent.ref !== receipt.ref || intent.tree !== receipt.tree || intent.sealDigest !== receipt.sealDigest) {
 				return await this.blockCandidate(new Error("candidate import intent conflicts with the retained result"));
 			}
+			if (this.recordValue.manifestDigest !== undefined && this.recordValue.manifestDigest !== sealed.manifest.digest) {
+				return await this.blockCandidate(new Error("candidate receipt conflicts with the retained manifest"));
+			}
 			const observe = () => readCandidateRef(plan).catch((error: unknown) => this.blockCandidate(error));
 			const observed = await observe();
 			if (!intent.attempted) {
 				if (observed !== undefined) return await this.blockCandidate(new Error("candidate ref already exists before the create attempt"));
 				await this.save({ candidateIntent: { ...intent, attempted: true } });
-				await createCandidateRef(plan, tree);
+				if (!await createCandidateRef(plan, tree)) {
+					return await this.blockCandidate(new Error("candidate ref create was rejected by Git"));
+				}
 			}
 			if ((intent.attempted ? observed : await observe()) !== tree) {
 				return await this.blockCandidate(new Error("candidate ref is missing or conflicting after the create attempt"));
 			}
 			await syncCandidateRef(plan);
-			if (this.recordValue.manifestDigest !== undefined && this.recordValue.manifestDigest !== sealed.manifest.digest) {
-				return await this.blockCandidate(new Error("candidate receipt conflicts with the retained manifest"));
-			}
 			if (this.recordValue.phase === "importing") {
 				await this.advance("imported", { manifestDigest: sealed.manifest.digest, resultDigest: receipt.sealDigest });
 			}
@@ -174,7 +176,8 @@ export class LeaseLifecycle {
 	}
 
 	private async blockCandidate(error: unknown): Promise<never> {
-		await this.markRecovery(`candidate recovery required: ${(error as Error).message}`);
+		const reason = `candidate recovery required: ${error instanceof Error ? error.message : String(error)}`.slice(0, 512);
+		if (this.recordValue.phase !== "recovery-required") await this.advance("recovery-required", { recoveryReason: reason });
 		throw error;
 	}
 
@@ -352,13 +355,14 @@ async function withLeaseOwner<T>(id: string, run: () => Promise<T>): Promise<T> 
 	finally { await new Promise<void>((done) => server.close(() => done())); }
 }
 
-async function persist(path: string, value: LeaseRecord): Promise<void> {
+async function persist(path: string, value: LeaseRecord, createOnly = false): Promise<void> {
 	const temp = `${path}.tmp.${process.pid}.${randomUUID()}`;
 	const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
 	try {
 		try { await handle.writeFile(`${JSON.stringify(value)}
 `); await handle.sync(); } finally { await handle.close(); }
-		await fs.rename(temp, path);
+		if (createOnly) await fs.link(temp, path);
+		else await fs.rename(temp, path);
 		if (process.platform === "linux") await syncCandidateDirectory(dirname(path));
 	} finally { await rm(temp, { force: true }); }
 }
@@ -368,8 +372,15 @@ async function loadRecord(root: string, id: string): Promise<LeaseRecord> {
 }
 
 async function ensurePrivateDirectory(path: string): Promise<void> {
-	await mkdir(path, { recursive: true, mode: 0o700 });
+	const first = await mkdir(path, { recursive: true, mode: 0o700 });
 	await assertPrivateDirectory(path);
+	if (process.platform !== "linux") return;
+	// Each newly created name must survive independently of the files it holds.
+	const parent = dirname(resolve(first ?? path));
+	for (let directory = dirname(resolve(path)); ; directory = dirname(directory)) {
+		await syncCandidateDirectory(directory);
+		if (directory === parent) break;
+	}
 }
 async function assertPrivateDirectory(path: string): Promise<void> {
 	const info = await lstat(path);
@@ -401,14 +412,20 @@ function decodeRecord(value: unknown, id: string): LeaseRecord {
 		typeof binding.projection !== "string" || !/^\d+:\d+$/.test(binding.projection))) {
 		throw new Error("lease journal candidate binding is malformed");
 	}
-	const importPhase = row.phase === "importing" || row.phase === "imported" || row.phase === "complete";
-	if ((binding && importPhase && !intent) || (intent !== undefined && (!intent || !binding ||
-		(!importPhase && row.phase !== "recovery-required") || intent.expectedOld !== null ||
-		typeof intent.ref !== "string" || !intent.ref.endsWith(`/leases/${id}/candidate`) ||
-		typeof intent.attempted !== "boolean" || typeof intent.tree !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(intent.tree) ||
-		!isDigest(intent.sealDigest) || ((row.phase === "imported" || row.phase === "complete") &&
-		(!intent.attempted || !isDigest(row.manifestDigest) || row.resultDigest !== intent.sealDigest))))) {
-		throw new Error("lease journal candidate intent or receipt is malformed");
+	const receiptPhase = row.phase === "imported" || row.phase === "complete";
+	const importPhase = row.phase === "importing" || receiptPhase;
+	const hasReceipt = row.manifestDigest !== undefined || row.resultDigest !== undefined;
+	if (intent !== undefined) {
+		if (!intent || !binding || (!importPhase && row.phase !== "recovery-required") || intent.expectedOld !== null ||
+			typeof intent.ref !== "string" || !intent.ref.endsWith(`/leases/${id}/candidate`) ||
+			typeof intent.attempted !== "boolean" || typeof intent.tree !== "string" ||
+			!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(intent.tree) || !isDigest(intent.sealDigest)) {
+			throw new Error("lease journal candidate intent is malformed");
+		}
+	}
+	if (binding && ((importPhase && !intent) || (hasReceipt && !receiptPhase && row.phase !== "recovery-required") ||
+		(receiptPhase && (!intent?.attempted || !isDigest(row.manifestDigest) || row.resultDigest !== intent.sealDigest)))) {
+		throw new Error("lease journal candidate receipt is malformed");
 	}
 	return row as unknown as LeaseRecord;
 }

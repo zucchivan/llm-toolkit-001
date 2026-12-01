@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import archiveFs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmod, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, symlink, truncate, writeFile, rm, utimes } from "node:fs/promises";
 import stagingFs from "node:fs/promises";
@@ -474,6 +474,8 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 		git("init", "--quiet", `--object-format=${objectFormat}`, ...(reftable ? ["--ref-format=reftable"] : []));
 		await mkdir(join(repo, "src"));
 		await writeFile(join(repo, ".gitignore"), "*.log\n");
+		await mkdir(join(repo, "src", "nested"));
+		await writeFile(join(repo, "src", "nested", ".gitignore"), "*.cache\n");
 		await writeFile(join(repo, "src", "keep"), "old");
 		await writeFile(join(repo, "src", "drop"), "remove me");
 		await writeFile(join(repo, "src", "swap"), "replace this file with a directory");
@@ -488,7 +490,9 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			create: async () => {}, writePid: attach, kill: async () => {},
 			populated, remove: async () => {}, revokeAndFence: fence,
 		};
-		const lease = await LeaseLifecycle.create(state, "implementer", "/delegated", cgroups);
+		const workspaceId = randomUUID();
+		const lease = await LeaseLifecycle.create(state, "implementer", "/delegated", cgroups, workspaceId);
+		expect(lease.record.id).toBe(workspaceId);
 		const input = {
 			planRevision: leaseId, taskId: "test-s4", baseTree, scopeBaseTree: baseTree,
 			controls: { root: repo, targetPaths: ["src/"], deniedPaths: ["hidden"] }, scratch: ["scratch"],
@@ -548,10 +552,14 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 		}, format);
 	});
 
-	it.each(["ignored", "protected", "outside", "mode", "replaced-root", "scratch-symlink"])("keeps the result absent on %s refusal", async (violation) => {
+	it.each(["ignored", "removed-ignore-rule", "protected", "outside", "mode", "replaced-root", "scratch-symlink"])("keeps the result absent on %s refusal", async (violation) => {
 		await fixture(async (f) => {
 			const input = f.input;
 			if (violation === "ignored") await writeFile(join(f.projection, "src", "new.log"), "ignored");
+			if (violation === "removed-ignore-rule") {
+				await rm(join(f.projection, "src", "nested", ".gitignore"));
+				await writeFile(join(f.projection, "src", "nested", "new.cache"), "ignored by base");
+			}
 			if (violation === "protected") await rm(join(f.projection, ".gitignore"));
 			if (violation === "outside") await writeFile(join(f.projection, "escape"), "outside target");
 			if (violation === "scratch-symlink") {
@@ -713,6 +721,96 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/missing or conflicting|seal digest|symbolic ref/);
 			expect((await f.reopen()).record.phase).toBe("recovery-required");
 			expect(f.refs()).toBe(prior);
+		});
+	});
+
+	it("does not adopt an identical ref from a writer that wins the CAS race", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			const renameFile = stagingFs.rename;
+			const spy = vi.spyOn(stagingFs, "rename").mockImplementation(async (from, to) => {
+				await renameFile(from, to);
+				if (to === f.journal) {
+					const next: LeaseRecord = JSON.parse(await readFile(to, "utf8"));
+					if (next.phase === "importing" && next.candidateIntent?.attempted) {
+						f.git("update-ref", f.ref, f.input.baseTree);
+					}
+				}
+			});
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/create was rejected/);
+			spy.mockRestore();
+			expect(f.refs()).toBe(f.input.baseTree);
+			expect((await f.reopen()).record.phase).toBe("recovery-required");
+			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/phase recovery-required/);
+		});
+	});
+
+	it("keeps split-index backing state and the checkpointed lease journal intact", async () => {
+		await fixture(async (f) => {
+			await expect(LeaseLifecycle.create(f.state, "implementer", "/delegated", f.cgroups, f.lease.record.id))
+				.rejects.toMatchObject({ code: "EEXIST" });
+			expect((await f.reopen()).record.candidateBinding).toEqual(f.lease.record.candidateBinding);
+			f.git("config", "core.splitIndex", "true");
+			f.git("update-index", "--split-index");
+			const gitDir = join(f.repo, ".git");
+			const before = (await readdir(gitDir)).filter((name) => name.startsWith("sharedindex."));
+			const index = await readFile(join(gitDir, "index"));
+			expect(before.length).toBeGreaterThan(0);
+			await writeFile(join(f.projection, "src", "keep"), "changed");
+			await f.fenceLease();
+			await f.lease.publishCandidate(f.input);
+			expect((await readdir(gitDir)).filter((name) => name.startsWith("sharedindex."))).toEqual(before);
+			expect(await readFile(join(gitDir, "index"))).toEqual(index);
+		});
+	});
+
+	it("refuses promisor configuration before building or publishing a candidate", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			f.git("config", "remote.origin.promisor", "true");
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/without promisor configuration/);
+			expect(f.refs()).toBe("");
+		});
+	});
+
+	it("blocks a previously completed lease if its candidate ref disappears", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			await f.lease.publishCandidate(f.input);
+			f.git("update-ref", "-d", f.ref);
+			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/missing or conflicting/);
+			expect((await f.reopen()).record.phase).toBe("recovery-required");
+			expect(f.refs()).toBe("");
+		});
+	});
+
+	it("validates the cumulative result against the integration parent before sealing", async () => {
+		await fixture(async (f) => {
+			f.git("update-index", "--force-remove", "--", "hidden");
+			const input = { ...f.input, scopeBaseTree: f.git("write-tree") };
+			const lease = await LeaseLifecycle.create(f.state, "implementer", "/delegated", f.cgroups);
+			await lease.prepareCandidate(input, f.materialize);
+			await lease.createCgroup();
+			await lease.beginLaunch();
+			await lease.fence();
+			await expect(lease.publishCandidate(input)).rejects.toThrow(/denied task-tree path/);
+			expect(f.git("for-each-ref", "refs/kit")).toBe("");
+			expect((await readdir(f.state)).filter((name) => name.endsWith(".seal"))).toEqual([]);
+		});
+	});
+
+	it("rejects a premature receipt in the journal before Git sees a create attempt", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			const spy = interruptJournal(f.journal, (next) => next.phase === "importing" && next.candidateIntent?.attempted === true);
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
+			spy.mockRestore();
+			const journal = JSON.parse(await readFile(f.journal, "utf8"));
+			await writeFile(f.journal, JSON.stringify({
+				...journal, manifestDigest: "a".repeat(64), resultDigest: "b".repeat(64),
+			}));
+			await expect(f.reopen()).rejects.toThrow(/journal candidate receipt/);
+			expect(f.refs()).toBe("");
 		});
 	});
 
