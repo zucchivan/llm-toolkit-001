@@ -1,12 +1,14 @@
 /** Host-only S4 candidate staging and Git publication. Called under the lease owner lock. */
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import fs, { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { assertAdmissiblePath, createTaskControls, shouldProjectPath, type TaskControls, type TaskControlsInput } from "../engine/controls.ts";
 import { assertGitOid, diffTrees, gitBytes, gitText, readBlob, readTreeEntries, resolveTree, runGit } from "../util/git-objects.ts";
 import { openSafeFile } from "../util/safe-read.ts";
 import { assertManifestPath, MANIFEST_MAX_TOTAL_BYTES, scanProjectionManifest, type SealedManifest } from "./manifest.ts";
+import { buildGitEnvironment, currentTrustedInstallation, gitHardeningArgs, requireTrustedTool } from "./trusted-exec.ts";
 
 export interface CandidateInput {
 	readonly planRevision: string;
@@ -25,7 +27,11 @@ export interface CandidateReceipt {
 	readonly sealDigest: string;
 }
 
-export type CandidateIntent = CandidateReceipt & { readonly expectedOld: null; readonly attempted: boolean };
+export type CandidateIntent = CandidateReceipt & {
+	readonly expectedOld: null;
+	readonly attempted: boolean;
+	readonly publication?: "pending" | "prepared" | "applied";
+};
 export type CandidateBinding = { readonly digest: string; readonly projection: string };
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -39,7 +45,7 @@ function digest(value: readonly unknown[]): string {
 
 export async function candidatePlan(state: string, leaseId: string, input: CandidateInput) {
 	const { planRevision, taskId } = input;
-	if (!UUID_V4.test(planRevision) || !TASK_ID.test(taskId)) throw new Error("invalid candidate ref identity");
+	if (!UUID_V4.test(leaseId) || !UUID_V4.test(planRevision) || !TASK_ID.test(taskId)) throw new Error("invalid candidate ref identity");
 	const baseTree = assertGitOid(input.baseTree);
 	const scopeBaseTree = assertGitOid(input.scopeBaseTree);
 	const controls = createTaskControls(input.controls);
@@ -245,7 +251,7 @@ export async function stageCandidateSeal(plan: CandidatePlan, binding: Candidate
 		for (const directory of [...directories].reverse()) await syncCandidateDirectory(directory);
 		await writeSyncedFile(join(temp, "digest"), `${value}\n`, 0o400);
 		await syncCandidateDirectory(temp);
-		await rename(temp, plan.seal);
+		await fs.rename(temp, plan.seal);
 		await syncCandidateDirectory(plan.state);
 	} finally {
 		await rm(temp, { recursive: true, force: true });
@@ -359,17 +365,54 @@ export async function readCandidateRef(plan: CandidatePlan): Promise<string | un
 	return undefined;
 }
 
-/** False denotes an explicit Git rejection. A lost process status leaves an uncertain attempt. */
-export async function createCandidateRef(plan: CandidatePlan, tree: string): Promise<boolean> {
-	const outcome = await runGit(plan.root, [
-		...FSYNC, "-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref",
-		plan.ref, tree, "0".repeat(tree.length),
-	], { overflow: "refuse" });
-	if (outcome.refused) return false;
-	if (outcome.code === null || outcome.signaledBy || outcome.timedOut || outcome.overflowed) {
-		throw new Error("candidate ref create outcome is uncertain");
+/** Git must hold the ref lock before the coordinator makes a commit possible. */
+export async function createCandidateRef(plan: CandidatePlan, tree: string, recordPrepared: () => Promise<void>): Promise<boolean> {
+	const prepare = `start\noption no-deref\ncreate ${plan.ref} ${assertGitOid(tree)}\nprepare\n`;
+	const installation = await currentTrustedInstallation();
+	const git = await requireTrustedTool(installation, "git", { targetRoot: plan.root });
+	const child = spawn(git.path, [
+		...gitHardeningArgs(), ...FSYNC, "-c", "core.logAllRefUpdates=false", "update-ref", "--stdin",
+	], { cwd: plan.root, env: buildGitEnvironment(), stdio: ["pipe", "pipe", "ignore"] });
+	child.on("error", () => { /* Close reports a failed spawn. */ });
+	child.stdin.on("error", () => { /* The exit status reports a closed Git transaction. */ });
+	const closed = new Promise<number | null>((done) => child.once("close", done));
+	const timeout = setTimeout(() => child.kill("SIGKILL"), 30_000);
+	let output = "";
+	let commitSent = false;
+	try {
+		child.stdin.write(prepare);
+		for await (const chunk of child.stdout) {
+			output += chunk.toString("ascii");
+			if (output.length > 64) throw new Error("candidate Git transaction returned unexpected output");
+			if (!commitSent && output === "start: ok\nprepare: ok\n") {
+				await recordPrepared();
+				commitSent = true;
+				child.stdin.end("commit\n");
+			}
+		}
+		const code = await closed;
+		if (code !== null && code > 0 && !commitSent) return false;
+		if (code !== 0 || !commitSent || output !== "start: ok\nprepare: ok\ncommit: ok\n") {
+			throw new Error("candidate ref create outcome is uncertain");
+		}
+		return true;
+	} finally {
+		child.stdin.destroy();
+		await closed;
+		clearTimeout(timeout);
 	}
-	return outcome.code === 0;
+}
+
+/** A successful read-only transaction proves no prepared writer still holds the ref lock. */
+export async function requireSettledCandidateRef(plan: CandidatePlan, oidLength: number): Promise<void> {
+	const observed = await readCandidateRef(plan);
+	const expected = observed ?? "0".repeat(oidLength);
+	const probe = await runGit(plan.root, ["update-ref", "--stdin"], {
+		input: `start\noption no-deref\nverify ${plan.ref} ${expected}\nprepare\nabort\n`, overflow: "refuse",
+	});
+	if (probe.code !== 0 || probe.stdout !== "start: ok\nprepare: ok\nabort: ok\n" || probe.signaledBy || probe.timedOut || probe.overflowed) {
+		throw new Error("candidate Git transaction has not been confirmed settled");
+	}
 }
 
 /** Git fsyncs the ref contents. Persist the names installed by its rename before acknowledging them. */
