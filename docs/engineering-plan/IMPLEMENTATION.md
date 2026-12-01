@@ -107,12 +107,12 @@ platforms/adapters remain unavailable. No live-model, live-PR, savings, latency 
 containment claim may be inferred from mocks. Real backend measurements must be
 explicitly labeled with host, pin and method, never generalized benchmarks.
 
-### Active packet — M1-P03: S4 host result pipeline implemented, certification still blocked
+### Active packet — M1-P03: S5 opt-in adapter source available, certification still blocked
 
 P03 has a bounded helper ABI/stdio adapter, an optional trusted launcher
 selection, and a standalone native launcher verified on the development host.
-The launcher has no production caller. Fixture creation requires enrolled
-offline runtime assets and a reviewed inventory. Import wiring requires a
+The opt-in adapter calls the launcher with a journaled gate binding.
+Fixture creation requires enrolled offline runtime assets and a reviewed inventory. Import wiring requires a
 complete fenced scan, host-only durable seal, and recovery using the exact
 private candidate ref. The P03 evidence records the obligation map and effect
 ordering. [P03 evidence](evidence/M1-P03.md)
@@ -156,7 +156,9 @@ verification remain in S3. [S3 acceptance evidence](evidence/M1-P03.md#s3-offlin
 S4 now binds the prepared projection, serializes host ownership, durably seals
 the fenced file set and recovers create-only publication of the lease's private
 candidate ref. [S4 evidence](evidence/M1-P03.md#s4-sealed-candidate-import)
-S5 now gates engine candidate consumption on a durable receipt issued by S4.
-Production launch, namespace admission and Bubblewrap/guest conformance remain
-pending.
-Packet closure requires real conformance and reviewer acceptance.
+S5 records the backend identity before launch and gates engine candidate
+consumption on a durable receipt issued by S4. Source wiring covers the
+native launcher, runtime verification, namespace admission, control isolation
+and the real conformance entry point. The guest control library and helper
+require a reproduced and reviewed release inventory. Packet closure requires
+real conformance with selected binaries and reviewer acceptance.

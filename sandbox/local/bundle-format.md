@@ -73,8 +73,11 @@ materialized inventory. Establishing that the selected files give a working
 runtime and import closure requires independent review and conformance.
 Host launcher and Bubblewrap digests are refused anywhere in the guest
 inventory. The host uses its existing trusted executable selection, and
-future wiring must bind the selected executable bytes to these host records
-without making those paths available in the guest. Project-specific prebuilt
+runtime binds the selected executable bytes to these host records and mounts
+only the reviewed guest inventory. The S5 runtime requires a guest
+`library` record at `guest/opt/kit/lib/libkit_guest_control.so` and the S5
+helper at `guest/opt/kit/helper/main.js`. Generic offline schema-1 validation
+also supports earlier bundles. Project-specific prebuilt
 dependency bundles keep their separate review and selection.
 
 Paths are case-sensitive bundle-relative names using ASCII letters, digits

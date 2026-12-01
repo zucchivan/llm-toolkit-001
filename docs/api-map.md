@@ -951,6 +951,17 @@ seals the complete projected file set and records a create-only transaction for
 it uses the original bindings and retained bytes. Recovery requires a settled
 Git transaction and durable success evidence before it accepts a matching direct
 ref. The engine retains ownership of integration refs and delivery.
+
+S5 adds `runLocalLease(input, work)` in `src/sandbox/local.ts` for explicitly
+admitted local work. It verifies the selected artifacts and fixture, records
+the local backend with the host's checkpoint callback, runs the fixed
+launcher ABI, and passes `GuestEnv` to `work` only after a validated
+in-namespace handshake. The call fences before returning, and implementer
+results carry the S4 receipt. `recoverLocalLease(state, leaseId, candidate?)`
+uses retained native identities for the original lease. An interrupted or
+failed operation has no completed-work record and cannot publish a
+candidate. The current CLI and wave dispatcher keep their existing backend.
+
 See [P03 slices S1–S5](engineering-plan/M1.md#p03-rust-launcher-and-versioned-bundle-amendment-operator-approved-2026-11-26)
 and [local operator status](../sandbox/local/README.md).
 

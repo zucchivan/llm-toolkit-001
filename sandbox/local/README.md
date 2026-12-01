@@ -5,8 +5,9 @@ loop still executes project tools/gates/probes on the host. Use trusted projects
 and fixtures only. The S2 native source and offline build script are present.
 The bundle format, offline validator, composer, archive intake and native
 installer and fixture builder are available for offline setup. Live
-installation, real fixture pins, enrollment and the production adapter remain pending.
-The local adapter stays non-default until M1-P05.
+installation, real fixture pins and enrollment remain pending. The opt-in S5
+adapter and conformance entry point are available for source review. The loop
+will continue using its existing backend through M1-P05 cutover.
 
 ## Approved choices (2026-11-26)
 
@@ -702,7 +703,9 @@ lease cgroup and gate identities before invoking the launcher. It must resolve
 the cgroup and its gate from those retained identities, including on reopen with another
 controller. An unavailable or substituted parent, cgroup or gate requires
 recovery. The normal adapter must supply a sanitized launcher environment and
-enforce approved artifact bytes. S2 has no production caller.
+enforce approved artifact bytes. The S5 adapter records the retained launcher
+path, digest and size with the delegated parent and boot, then records the
+exact child and gate device/inode and gate creation time before launch.
 
 The gate is an operator-owned mode-0600, 24-byte regular file with one hard
 link. Its record is magic `KLG1`, state byte (1 ready, 2 spent, 3 revoked),
@@ -740,8 +743,8 @@ launcher revokes permission under the same lock before issuing
 `cgroup.kill` and observing `populated 0`. A fresh controller uses
 `--fence` after launcher loss, with the same FD 3 and FD 6 bindings. This
 operation returns success only after revocation and empty observation. A
-failure with uncertain state must remain recovery-required. The future
-adapter independently verifies the fence before scanning or import.
+failure with uncertain state must remain recovery-required. The adapter checks the revoked gate and empty cgroup independently before
+scanning or import.
 Keep the fresh cgroup free of kill writes before launch. On affected Linux
 kernels a pre-launch write advances its kill sequence and can kill the first
 clone. See the [upstream kernel fix](https://kernel.googlesource.com/pub/scm/linux/kernel/git/tip/tip/+/8e359920216689b3b79e0fe8961a77fe312a511f).
@@ -874,6 +877,74 @@ for investigation. Leave the wave blocked and retain its original lease identity
 Never edit the journal, move or delete the refs, or synthesize the receipt to
 clear this condition.
 
+## Opt-in adapter and conformance
+
+`runLocalLease(input, work)` is a host-internal entry point in
+`src/sandbox/local.ts`. Call it with the already checkpointed workspace UUID,
+role, timeout, exact Git tree and controls, approved profile, manifest bytes,
+fixture lock path and reviewed lock digest. The host supplies a
+`checkpointBackend` callback that durably binds the UUID to
+`workspaceBackend: "local"` before creating the cgroup or starting the
+launcher. Any engine reader of that checkpoint requires a matching local
+candidate receipt. Historical host checkpoints may still identify their
+earlier frozen tree by its exact OID.
+
+The adapter verifies the three explicit tool selections against the pinned
+bundle, remeasures the complete fixture, and builds a private projection
+directly from Git objects. Keep the approved artifacts and state parent under
+exclusive operator control during use and recovery. Positive binds provide
+the reviewed runtime, private work view, readonly controls and disposable
+scratch. For project dependencies under `/work/node_modules`, include the
+reviewed `guest/work/package-lock.json` in the bundle and bind the exact
+matching project lockfile readonly. The default engine still uses its
+existing run path.
+
+Include the pinned `libkit_guest_control.so` built by `build-launcher.sh` as
+a guest `library` at `guest/opt/kit/lib/libkit_guest_control.so`, and rebuild
+the helper and its exact import closure from the S5 sources. The library
+makes the helper non-dumpable after exec and denies session-keyring syscalls.
+Workload children receive their own stdio. The trusted helper checks
+privileges, mount modes, PID visibility and network interfaces inside the
+namespace. The host compares namespace identities, the exact Node/glibc
+versions, readonly mounts and the lease handshake before handing out
+`GuestEnv`. The loader library and helper change the earlier unsigned release
+inventory. Reproduce and review the new bytes before signing or installing.
+
+`recoverLocalLease(state, leaseId, candidate?)` requires the original private
+journal and delegation. It verifies the retained launcher selection even if
+the current profile or fixture has changed. A previously interrupted launch
+can only be fenced. Candidate publication resumes from the original inputs
+only if the host recorded successful work. A lost boot, delegation, cgroup,
+gate or launcher identity requires operator recovery. Retain the state and
+exact cgroup for investigation. The adapter does not remove either.
+
+For example, from a trusted source checkout, call the recovery API with
+caller-supplied values from the operator-held record. Set `candidate_input`
+to a private JSON file containing the original `CandidateInput` when resuming
+an implementer result.
+
+```bash
+"$trusted_node" --input-type=module - "$lease_state" "$lease_id" "$candidate_input" <<'JS'
+import { readFile } from "node:fs/promises";
+import { recoverLocalLease } from "./dist/sandbox/local.js";
+const [, , state, id, input] = process.argv;
+const candidate = input ? JSON.parse(await readFile(input, "utf8")) : undefined;
+console.log(await recoverLocalLease(state, id, candidate));
+JS
+```
+
+The real lane takes one caller-supplied mode-0600 JSON input through
+`KIT_TEST_LOCAL_INPUT`. Keep it outside all Git worktrees. Provide
+`profilePath`, `projectRoot`, `stateParent`, `baseTree`, `manifestPath`,
+`bundleVersion`, `fixtureLockPath` and `fixtureLockSha256`. Use the exact
+reviewed bundle, prepared rootfs and enrolled disposable Git project. Its
+immutable fixture tree must have `src/canary.txt` with `local fixture`
+followed by LF, a tracked `PROMPT.md`, and no tracked `dist` entries.
+Set `stateParent` to an approved private mode-0700 directory outside both
+checkouts. The conformance lane creates private candidate refs in the
+disposable repository and retains per-case journals and cgroups for review.
+Run from the approved delegated cgroup on the qualified host.
+
 ## Implementation dispatch
 
 Authoritative strict paths/acceptance are in
@@ -885,7 +956,7 @@ Authoritative strict paths/acceptance are in
 | S2 | Rust crate/build inputs/fixed argv-FD-status ABI and real placement/FD/owner-loss proofs | Locked build and six real native canaries passed on the development host. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s2-merge-review-verification-2026-11-27). |
 | S3 | Bundle format/provenance/approval/install separation and offline fixture | Offline tools and fixture builder exercised with synthetic assets. D1 first-phase inventories matched for the earlier composer. Real fixture pins and qualification, final release evidence, live installation and enrollment remain pending. |
 | S4 | Full scan/writer exclusion/durable seal/private candidate-ref recovery | Host staging and Git publication exercised with real repositories and a synthetic cgroup boundary. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s4-sealed-candidate-import). |
-| S5 | Production lease wiring, in-namespace checks and real conformance | Engine consumption and publication recovery require an S4 receipt. Production launch and real conformance remain pending. |
+| S5 | Opt-in lease wiring, in-namespace checks and real conformance | Source and offline tests are available. Real conformance and reviewer acceptance are pending. |
 
 Existing helper ABI, lifecycle and manifest fixtures do not prove host containment.
 S1 does not execute native code, add runtime npm dependencies, select production
@@ -901,15 +972,15 @@ npm test
 git diff --check
 ```
 
-Future required real lane, **not runnable until its files/assets/prerequisites
-exist**:
+Run the required real lane after release, enrollment and fixture approval:
 
 ```bash
 /usr/bin/env -i ./sandbox/local/make-fixture-rootfs.sh \
   "$setup_dir/install-toolchain" "$install_parent" "$bundle_version" "$reviewed_manifest_sha256" \
   "$trusted_node" "$reviewed_node_sha256" "$setup_dir/verifier.mjs" "$reviewed_verifier_sha256" \
   "$installed_fixture_lock" "$reviewed_fixture_lock_sha256" "$private_output_parent"
-KIT_TEST_BACKEND=local npm test -- test/sandbox-conformance.test.ts
+KIT_TEST_BACKEND=local KIT_TEST_LOCAL_INPUT="$reviewed_conformance_input" \
+  npm test -- test/sandbox-conformance.test.ts
 ```
 
 A missing namespace/cgroup/clone3 capability or artifact in the explicit real lane
