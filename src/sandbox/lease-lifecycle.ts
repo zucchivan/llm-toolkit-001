@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	buildCandidateTree, candidatePlan, createCandidateRef, directoryIdentity, readCandidateRef,
-	readCandidateSeal, stageCandidateSeal, syncCandidateDirectory, syncCandidateRef, verifyCandidateProjection,
+	readCandidateSeal, requireSettledCandidateRef, stageCandidateSeal, syncCandidateDirectory, syncCandidateRef, verifyCandidateProjection,
 	type CandidateBinding, type CandidateInput, type CandidateIntent, type CandidateReceipt,
 } from "./local.ts";
 
@@ -121,6 +121,12 @@ export class LeaseLifecycle {
 			}
 			const plan = await candidatePlan(this.root, id, input);
 			if (binding.digest !== plan.digest) throw new Error("candidate import binding differs from the prepared lease");
+			const interrupted = this.recordValue.candidateIntent;
+			if (interrupted?.attempted && interrupted.publication !== "applied" && this.recordValue.resultDigest === undefined) {
+				if (interrupted.publication === undefined) throw new Error("legacy candidate attempt requires manual recovery");
+				if (interrupted.publication === "prepared") await requireSettledCandidateRef(plan, interrupted.tree.length);
+				return await this.blockCandidate(new Error("candidate ref create has no durable success proof"));
+			}
 
 			let sealed = await readCandidateSeal(plan, binding).catch((error: unknown) => this.blockCandidate(error));
 			let tree: string;
@@ -149,15 +155,16 @@ export class LeaseLifecycle {
 				return await this.blockCandidate(new Error("candidate receipt conflicts with the retained manifest"));
 			}
 			const observe = () => readCandidateRef(plan).catch((error: unknown) => this.blockCandidate(error));
-			const observed = await observe();
 			if (!intent.attempted) {
-				if (observed !== undefined) return await this.blockCandidate(new Error("candidate ref already exists before the create attempt"));
-				await this.save({ candidateIntent: { ...intent, attempted: true } });
-				if (!await createCandidateRef(plan, tree)) {
+				if (await observe() !== undefined) return await this.blockCandidate(new Error("candidate ref already exists before the create attempt"));
+				const attempt = { ...intent, attempted: true, publication: "pending" } as const;
+				await this.save({ candidateIntent: attempt });
+				if (!await createCandidateRef(plan, tree, () => this.save({ candidateIntent: { ...attempt, publication: "prepared" } }))) {
 					return await this.blockCandidate(new Error("candidate ref create was rejected by Git"));
 				}
+				await this.save({ candidateIntent: { ...attempt, publication: "applied" } });
 			}
-			if ((intent.attempted ? observed : await observe()) !== tree) {
+			if (await observe() !== tree) {
 				return await this.blockCandidate(new Error("candidate ref is missing or conflicting after the create attempt"));
 			}
 			await syncCandidateRef(plan);
@@ -254,6 +261,10 @@ export class LeaseLifecycle {
 
 	private async markRecovery(reason: string): Promise<void> {
 		if (TERMINAL.has(this.recordValue.phase)) return;
+		const intent = this.recordValue.candidateIntent;
+		if (this.recordValue.phase === "importing" && intent?.attempted && (intent.publication === undefined || intent.publication === "prepared")) {
+			throw new Error("candidate Git transaction requires publication recovery");
+		}
 		await this.advance("recovery-required", { recoveryReason: reason.slice(0, 512) });
 	}
 
@@ -419,12 +430,14 @@ function decodeRecord(value: unknown, id: string): LeaseRecord {
 		if (!intent || !binding || (!importPhase && row.phase !== "recovery-required") || intent.expectedOld !== null ||
 			typeof intent.ref !== "string" || !intent.ref.endsWith(`/leases/${id}/candidate`) ||
 			typeof intent.attempted !== "boolean" || typeof intent.tree !== "string" ||
+			(intent.publication !== undefined && (!intent.attempted || !["pending", "prepared", "applied"].includes(intent.publication))) ||
 			!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(intent.tree) || !isDigest(intent.sealDigest)) {
 			throw new Error("lease journal candidate intent is malformed");
 		}
 	}
 	if (binding && ((importPhase && !intent) || (hasReceipt && !receiptPhase && row.phase !== "recovery-required") ||
-		(receiptPhase && (!intent?.attempted || !isDigest(row.manifestDigest) || row.resultDigest !== intent.sealDigest)))) {
+		(receiptPhase && (!intent?.attempted || (intent.publication !== undefined && intent.publication !== "applied") ||
+			!isDigest(row.manifestDigest) || row.resultDigest !== intent.sealDigest)))) {
 		throw new Error("lease journal candidate receipt is malformed");
 	}
 	return row as unknown as LeaseRecord;

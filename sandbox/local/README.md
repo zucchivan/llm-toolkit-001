@@ -807,15 +807,23 @@ seal digest, exact tree OID, and expected absent state for this private ref.
 
 `refs/kit/<planRevision>/tasks/<taskId>/leases/<leaseId>/candidate`
 
-The journal records the attempt before Git performs the create-only,
-no-dereference compare-and-swap. It records the result receipt after the exact
-ref and Git directories have been verified and synced. When reopening, call
-`publishCandidate` with the original bindings. A durable seal skips the guest
-projection entirely. A pre-attempt intent may continue against an absent ref.
-An attempted import with an unknown outcome requires the same observed direct
-ref and reverified retained bytes. An explicit CAS rejection or a missing,
-conflicting or symbolic ref blocks recovery. Keep the original journal and seal
-for diagnosis. Integration and delivery refs retain their existing owners.
+The journal records the attempt before starting a create-only, no-dereference
+Git transaction. Git locks the candidate ref during preparation. The coordinator
+records that preparation durably before sending `commit`. Loss of the controller
+before it sends `commit` leaves Git to abort on EOF. After the controller observes
+Git's successful commit and exit, it records success before verifying and syncing
+the exact ref and Git directories and writing the result receipt.
+
+When reopening, call `publishCandidate` with the original bindings. A durable
+seal skips the guest projection. A pre-attempt intent may continue against an
+absent ref. With a recorded Git success, the same observed direct ref and
+reverified seal recover the receipt. An interrupted prepared transaction must
+settle before recovery can decide its disposition. Without a recorded success,
+the lease requires recovery even when the ref has the expected OID. Explicit CAS
+rejection and missing, conflicting or symbolic refs also block recovery. Older
+in-flight journals without a recorded outcome require manual recovery. Keep the
+original journal and seal for diagnosis. Integration and delivery refs retain
+their existing owners.
 
 ## Implementation dispatch
 

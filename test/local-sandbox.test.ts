@@ -7,6 +7,7 @@ import stagingFs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LeaseLifecycle, type CgroupOps, type LeaseRecord } from "../src/sandbox/lease-lifecycle.ts";
 import { prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
@@ -672,7 +673,30 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 		});
 	});
 
-	it.each(["before-intent", "before-attempt", "before-receipt", "after-receipt", "before-complete"])(
+	it.each([false, true])("reopens across seal installation (rename happened: %s)", async (renamed) => {
+		await fixture(async (f) => {
+			const file = join(f.projection, "src", "keep");
+			await writeFile(file, "original seal");
+			await f.fenceLease();
+			const renameFile = stagingFs.rename;
+			const spy = vi.spyOn(stagingFs, "rename").mockImplementation(async (from, to) => {
+				if (to !== f.seal || renamed) await renameFile(from, to);
+				if (to === f.seal) throw new Error("interrupted seal installation");
+			});
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted seal installation/);
+			spy.mockRestore();
+			expect(f.refs()).toBe("");
+			const reopened = await f.reopen();
+			expect(reopened.record.phase).toBe("fenced");
+			expect(reopened.record.candidateIntent).toBeUndefined();
+			await writeFile(file, "changed projection");
+			const receipt = await reopened.publishCandidate(f.input);
+			expect(f.git("show", `${receipt.tree}:src/keep`)).toBe(renamed ? "original seal" : "changed projection");
+			expect(f.fence).toHaveBeenCalledTimes(renamed ? 2 : 3);
+		});
+	});
+
+	it.each(["before-intent", "before-attempt", "after-applied", "before-receipt", "after-receipt", "before-complete"])(
 		"reopens the same sealed bytes across an interruption %s", async (point) => {
 			await fixture(async (f) => {
 				await writeFile(join(f.projection, "src", "keep"), "sealed value");
@@ -680,12 +704,13 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 				const spy = interruptJournal(f.journal, (next) => {
 					if (point === "before-intent") return next.phase === "importing" && !next.candidateIntent?.attempted;
 					if (point === "before-attempt") return next.phase === "importing" && next.candidateIntent?.attempted === true;
+					if (point === "after-applied") return next.candidateIntent?.publication === "applied";
 					if (point === "before-complete") return next.phase === "complete";
 					return next.phase === "imported";
-				}, point === "after-receipt");
+				}, point === "after-receipt" || point === "after-applied");
 				await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
 				spy.mockRestore();
-				expect(Boolean(f.refs())).toBe(["before-receipt", "after-receipt", "before-complete"].includes(point));
+				expect(Boolean(f.refs())).toBe(["after-applied", "before-receipt", "after-receipt", "before-complete"].includes(point));
 				const prior = f.refs();
 				await writeFile(join(f.projection, "src", "keep"), "post-seal change");
 				const reopened = await f.reopen();
@@ -718,30 +743,76 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 				await writeFile(file, "changed retained content");
 			}
 			const prior = f.refs();
-			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/missing or conflicting|seal digest|symbolic ref/);
+			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/no durable success proof|missing or conflicting|seal digest|symbolic ref/);
 			expect((await f.reopen()).record.phase).toBe("recovery-required");
 			expect(f.refs()).toBe(prior);
 		});
 	});
 
-	it("does not adopt an identical ref from a writer that wins the CAS race", async () => {
+	it.each([false, true])("refuses an identical competing ref (rejection journal interrupted: %s)", async (interrupt) => {
 		await fixture(async (f) => {
 			await f.fenceLease();
 			const renameFile = stagingFs.rename;
 			const spy = vi.spyOn(stagingFs, "rename").mockImplementation(async (from, to) => {
-				await renameFile(from, to);
 				if (to === f.journal) {
-					const next: LeaseRecord = JSON.parse(await readFile(to, "utf8"));
-					if (next.phase === "importing" && next.candidateIntent?.attempted) {
+					const next: LeaseRecord = JSON.parse(await readFile(from, "utf8"));
+					if (next.phase === "recovery-required" && interrupt) throw new Error("interrupted journal write");
+					if (next.phase === "importing" && next.candidateIntent?.publication === "pending") {
 						f.git("update-ref", f.ref, f.input.baseTree);
 					}
 				}
+				await renameFile(from, to);
 			});
-			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/create was rejected/);
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(interrupt ? /interrupted journal write/ : /create was rejected/);
 			spy.mockRestore();
 			expect(f.refs()).toBe(f.input.baseTree);
+			if (interrupt) await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/no durable success proof/);
 			expect((await f.reopen()).record.phase).toBe("recovery-required");
 			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/phase recovery-required/);
+		});
+	});
+
+	it.each(["files", "reftable"])("keeps recovery pending while a prepared %s transaction holds the ref lock", async (format) => {
+		if (format === "reftable" && gitRefFormat !== "files" && gitRefFormat !== "reftable") return;
+		await fixture(async (f) => {
+			await f.fenceLease();
+			const spy = interruptJournal(f.journal, (next) => next.candidateIntent?.publication === "prepared", true);
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
+			spy.mockRestore();
+			expect(f.refs()).toBe("");
+
+			const child = spawn("git", ["-C", f.repo, "update-ref", "--stdin"], { stdio: ["pipe", "pipe", "ignore"] });
+			const exit = once(child, "close");
+			const stdout = createInterface({ input: child.stdout });
+			try {
+				child.stdin.write(`start\ncreate ${f.ref} ${f.input.baseTree}\nprepare\n`);
+				const lines = stdout[Symbol.asyncIterator]();
+				expect((await lines.next()).value).toBe("start: ok");
+				expect((await lines.next()).value).toBe("prepare: ok");
+				await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/not been confirmed settled/);
+			await expect((await f.reopen()).markRecoveryRequired("manual interruption")).rejects.toThrow(/requires publication recovery/);
+				expect((await f.reopen()).record.phase).toBe("importing");
+			} finally {
+				child.stdin.end("abort\n");
+				await exit;
+				stdout.close();
+			}
+			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/no durable success proof/);
+			expect((await f.reopen()).record.phase).toBe("recovery-required");
+			expect(f.refs()).toBe("");
+		}, "sha1", format === "reftable");
+	});
+
+	it("requires recovery if Git applied the ref before the success record was written", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			const spy = interruptJournal(f.journal, (next) => next.candidateIntent?.publication === "applied");
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
+			spy.mockRestore();
+			expect(f.refs()).toBe(f.input.baseTree);
+			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/no durable success proof/);
+			expect((await f.reopen()).record.phase).toBe("recovery-required");
+			expect(f.refs()).toBe(f.input.baseTree);
 		});
 	});
 
