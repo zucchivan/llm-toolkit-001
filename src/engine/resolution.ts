@@ -496,6 +496,7 @@ async function recordRetry(
 			parent,
 			startTree,
 			leaseId: checkpoint.leaseId,
+			workspaceBackend: checkpoint.workspaceBackend,
 			grantedFeedbackIds: [],
 			code: "human-retry",
 		}],
@@ -703,6 +704,7 @@ async function recordAcceptTree(
 				startTree,
 				candidate: requestedTree,
 				leaseId: checkpoint.leaseId,
+				workspaceBackend: checkpoint.workspaceBackend,
 				grantedFeedbackIds: [],
 			}],
 			rows: [{
@@ -741,6 +743,7 @@ async function recordAcceptTree(
 				startTree: await resolveTree(root, checkpoint.startTree),
 				candidate: requestedTree,
 				leaseId: checkpoint.leaseId,
+				workspaceBackend: checkpoint.workspaceBackend,
 				grantedFeedbackIds: [],
 			}],
 			rows: [{

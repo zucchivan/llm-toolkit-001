@@ -1,14 +1,94 @@
-/** Host-only S4 candidate staging and Git publication. Called under the lease owner lock. */
+/** Host-only local lease admission, candidate staging and Git publication. */
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import fs, { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { assertAdmissiblePath, createTaskControls, shouldProjectPath, type TaskControls, type TaskControlsInput } from "../engine/controls.ts";
+import fs, { lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { assertAdmissiblePath, createTaskControls, isReadOnlyPath, shouldProjectPath, type TaskControls, type TaskControlsInput } from "../engine/controls.ts";
 import { assertGitOid, diffTrees, gitBytes, gitText, readBlob, readTreeEntries, resolveTree, runGit } from "../util/git-objects.ts";
-import { openSafeFile } from "../util/safe-read.ts";
-import { assertManifestPath, MANIFEST_MAX_TOTAL_BYTES, scanProjectionManifest, type SealedManifest } from "./manifest.ts";
-import { buildGitEnvironment, currentTrustedInstallation, gitHardeningArgs, requireTrustedTool } from "./trusted-exec.ts";
+import { openSafeFile, requireSafeRead } from "../util/safe-read.ts";
+import { assertManifestPath, MANIFEST_MAX_TOTAL_BYTES, parseLocalBundleManifest, scanProjectionManifest, verifyLocalFixture, type SealedManifest } from "./manifest.ts";
+import { buildGitEnvironment, currentTrustedInstallation, gitHardeningArgs, requireTrustedTool, selectInstallation } from "./trusted-exec.ts";
+import { admitBackend, BASE_GUEST_ENV, isInsideOrEqual, resolveProjectGrant } from "./policy.ts";
+import type { HostProfile } from "./types.ts";
+import { LeaseLifecycle, type LeaseRole } from "./lease-lifecycle.ts";
+import { GuestEnv } from "./guest-env.ts";
+import {
+	createGuestStdioStream, LOCAL_CONTROL_LIBRARY, LOCAL_NAMESPACE_NAMES,
+} from "./guest-helper-main.ts";
+
+export type LocalRuntimeInput = Readonly<{
+	profile: HostProfile;
+	targetRoot: string;
+	bundleVersion: string;
+	manifestBytes: Uint8Array;
+	fixtureLockPath: string;
+	fixtureLockSha256: string;
+}>;
+
+export interface LocalRuntime {
+	readonly rootfs: string;
+	readonly targetRoot: string;
+	readonly launcher: string;
+	readonly bwrap: string;
+	readonly manifest: ReturnType<typeof parseLocalBundleManifest>;
+	readonly fixture: Awaited<ReturnType<typeof verifyLocalFixture>>;
+}
+
+export async function selectLocalRuntime(input: LocalRuntimeInput): Promise<LocalRuntime> {
+	if (process.platform !== "linux" || process.arch !== "x64" || !process.getuid?.() || process.getuid() !== process.geteuid?.()) {
+		throw new Error("local containment requires unprivileged Linux x64");
+	}
+	const { targetRoot, profile, manifestBytes, bundleVersion } = input;
+	if (await realpath(targetRoot) !== targetRoot) throw new Error("local target must be canonical");
+	const grant = resolveProjectGrant(profile, targetRoot);
+	if (!grant.ok) throw new Error(grant.message);
+	const admission = admitBackend(profile, grant.value, { backend: "local" });
+	if (!admission.ok) throw new Error(admission.message);
+	const { rootfs, manifestSha256, deps } = admission.value.toolchain;
+	if (!rootfs || await realpath(rootfs) !== rootfs || isInsideOrEqual(targetRoot, rootfs, "linux") ||
+		isInsideOrEqual(rootfs, targetRoot, "linux") || deps || isInsideOrEqual(targetRoot, input.fixtureLockPath, "linux")) {
+		throw new Error("local runtime requires a canonical offline rootfs outside the target, with dependencies in the bundle");
+	}
+	const manifest = parseLocalBundleManifest(manifestBytes, { bundleVersion, manifestSha256 });
+	const header = process.report.getReport() as { header?: { glibcVersionRuntime?: string } };
+	const glibc = header.header?.glibcVersionRuntime;
+	if (!glibc || !/^\d+\.\d+(?:\.\d+)?$/.test(glibc) ||
+		glibc.localeCompare(manifest.abi.hostMinGlibc, "en", { numeric: true }) < 0) {
+		throw new Error("local host glibc does not satisfy the bundle ABI");
+	}
+	const installation = selectInstallation({ installation: profile.installation });
+	const [launcher, bwrap, helper] = await Promise.all([
+		requireTrustedTool(installation, "localLauncher", { targetRoot }),
+		requireTrustedTool(installation, "bwrap", { targetRoot }),
+		requireTrustedTool(installation, "helper", { targetRoot }),
+	]);
+	for (const [path, role] of [[launcher.path, "launcher"], [bwrap.path, "bwrap"], [helper.path, "helper"]] as const) {
+		const file = manifest.files.find((entry) => entry.role === role);
+		if (!file) throw new Error("local bundle tool is absent");
+		await verifySelectedLocalFile(path, file);
+	}
+	if (!manifest.files.some((file) => file.role === "library" && file.path === `guest${LOCAL_CONTROL_LIBRARY}`)) {
+		throw new Error("local bundle lacks the guest control isolation library");
+	}
+	const fixture = await verifyLocalFixture(rootfs, manifest, manifestSha256, input.fixtureLockPath, input.fixtureLockSha256);
+	return { launcher: launcher.path, bwrap: bwrap.path, rootfs, targetRoot, manifest, fixture };
+}
+
+export async function verifySelectedLocalFile(path: string, file: { size: number; mode: number; sha256: string }): Promise<void> {
+	const measured = requireSafeRead(await openSafeFile({ root: dirname(path), path: basename(path) }));
+	try {
+		if (measured.size !== file.size || (measured.mode & 0o7777) !== file.mode) {
+			throw new Error("local artifact size or mode differs from the bundle");
+		}
+		const bytes = requireSafeRead(await measured.readBytes({ maxBytes: file.size, requireUnchanged: true }));
+		if (createHash("sha256").update(bytes).digest("hex") !== file.sha256) {
+			throw new Error("local artifact digest differs from the bundle");
+		}
+	} finally {
+		await measured.close();
+	}
+}
 
 export interface CandidateInput {
 	readonly planRevision: string;
@@ -19,6 +99,179 @@ export interface CandidateInput {
 	readonly scopeBaseTree: string;
 	readonly controls: TaskControlsInput;
 	readonly scratch?: readonly string[];
+}
+
+export class LocalContainmentUnavailable extends Error {
+	readonly code = "containment-unavailable";
+	constructor(cause: unknown) {
+		super("local containment unavailable", { cause });
+	}
+}
+
+export interface LocalLeaseInput extends LocalRuntimeInput {
+	/** UUID already recorded by the host workspace checkpoint. */
+	readonly leaseId: string;
+	readonly role: LeaseRole;
+	readonly state: string;
+	readonly candidate: CandidateInput;
+	readonly timeoutMs: number;
+	/** Commit this identity to host engine state and resolve only after durable acknowledgement. */
+	readonly checkpointBackend: (value: { leaseId: string; workspaceBackend: "local" }) => Promise<void>;
+}
+
+const LOCAL_SCRATCH = new Set(["coverage", "dist", "build", ".cache"]);
+
+export async function runLocalLease<T>(
+	input: LocalLeaseInput, work: (env: GuestEnv, signal: AbortSignal) => Promise<T>,
+): Promise<{ value: T; receipt?: CandidateReceipt }> {
+	let lease: LeaseLifecycle;
+	let admitted = false;
+	let value: T;
+	const candidate = structuredClone(input.candidate);
+	const { leaseId, role, state, targetRoot, timeoutMs, checkpointBackend } = input;
+	const runtime = await selectLocalRuntime(input).catch((error: unknown) => { throw new LocalContainmentUnavailable(error); });
+	try {
+		if (candidate.controls.root !== targetRoot || resolve(state) !== state ||
+			isInsideOrEqual(runtime.rootfs, state, "linux") || isInsideOrEqual(state, runtime.rootfs, "linux") ||
+			isInsideOrEqual(targetRoot, state, "linux")) throw new Error("unsafe local workspace binding");
+		if (candidate.scratch?.some((path) => !LOCAL_SCRATCH.has(path))) throw new Error("unapproved local scratch mount");
+		lease = await LeaseLifecycle.createNative(state, role, leaseId, runtime);
+		const plan = await candidatePlan(state, leaseId, candidate);
+		const base = await baseEntries(plan);
+		const materialize = async (directory: string) => await materializeLocalProjection(plan, base, runtime, directory);
+		if (role === "implementer") await lease.prepareCandidate(candidate, materialize);
+		else {
+			await mkdir(plan.projection, { mode: 0o700 });
+			await materialize(plan.projection);
+			await verifyCandidateProjection(plan);
+		}
+		const { argv, readonly } = localBubblewrapArgs(plan, base, runtime, role);
+		const hostNamespaces = await Promise.all(LOCAL_NAMESPACE_NAMES.map((name) => readlink(`/proc/self/ns/${name}`)));
+		await checkpointBackend({ leaseId, workspaceBackend: "local" });
+		await lease.createCgroup();
+		value = await lease.runNative(argv, timeoutMs, async ({ input, output, signal, admit }) => {
+			const stream = createGuestStdioStream(input, output);
+			const env = new GuestEnv({
+				stream, leaseId, role, cwd: "/work",
+				validateHandshake: (proof) => validateLocalHandshake(proof, hostNamespaces, readonly, runtime),
+			});
+			await env.ready;
+			await admit();
+			admitted = true;
+			return await work(env, signal);
+		});
+	} catch (error) {
+		if (admitted) throw error;
+		throw new LocalContainmentUnavailable(error);
+	}
+	if (role === "implementer") return { value, receipt: await lease.publishCandidate(candidate) };
+	await lease.complete();
+	return { value };
+}
+
+/** Reconcile the original UUID using the retained installation and reviewed pins. */
+export async function recoverLocalLease(
+	state: string, leaseId: string, candidate?: CandidateInput,
+): Promise<{ phase: string; receipt?: CandidateReceipt }> {
+	const boundInput = candidate && structuredClone(candidate);
+	const lease = await LeaseLifecycle.reopen(state, leaseId);
+	if (!lease.record.native) throw new Error("this is not a native local lease");
+	const recovered = await lease.reconcile();
+	if (recovered.native?.completed) {
+		if (recovered.role === "implementer") {
+			if (!boundInput) throw new Error("native candidate recovery requires the original binding");
+			const receipt = await lease.publishCandidate(boundInput);
+			return { phase: lease.record.phase, receipt };
+		}
+		if (recovered.phase === "fenced") await lease.complete();
+	}
+	return { phase: lease.record.phase };
+}
+
+async function materializeLocalProjection(
+	plan: CandidatePlan, base: Awaited<ReturnType<typeof baseEntries>>, runtime: LocalRuntime, directory: string,
+): Promise<void> {
+	if (base.projected.size > 100_000) throw new Error("local projection entry limit exceeded");
+	let total = 0;
+	for (const { path, oid, mode } of base.projected.values()) {
+		const bytes = await readBlob(plan.root, oid);
+		total += bytes.length;
+		if (total > MANIFEST_MAX_TOTAL_BYTES) throw new Error("local projection exceeds its byte limit");
+		const target = join(directory, path);
+		await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+		await writeFile(target, bytes, { flag: "wx", mode: mode === "100755" ? 0o700 : 0o600 });
+	}
+	for (const path of plan.scratch) await mkdir(join(directory, path), { mode: 0o700 });
+	if (runtime.fixture.dependencies) {
+		const lock = runtime.manifest.files.find((file) => file.path === "guest/work/package-lock.json" && file.role === "lockfile");
+		if (!lock || runtime.manifest.files.some((file) => file.role === "dependency" && file.path.startsWith("guest/work/node_modules/") &&
+			file.lockfile !== lock.path)) throw new Error("local dependencies require the reviewed project lockfile");
+		await verifySelectedLocalFile(join(directory, "package-lock.json"), { ...lock, mode: 0o600 });
+		await mkdir(join(directory, "node_modules"), { mode: 0o700 });
+	}
+}
+
+function localBubblewrapArgs(
+	plan: CandidatePlan, base: Awaited<ReturnType<typeof baseEntries>>, runtime: LocalRuntime, role: LeaseRole,
+): { argv: string[]; readonly: string[] } {
+	const argv = [
+		"--unshare-user", "--disable-userns", "--assert-userns-disabled",
+		"--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
+		"--as-pid-1", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+		"--clearenv", "--chdir", "/work",
+	];
+	const readonly = ["/", "/proc"];
+	for (const [name, value] of Object.entries({ ...BASE_GUEST_ENV, LD_PRELOAD: LOCAL_CONTROL_LIBRARY })) {
+		argv.push("--setenv", name, value);
+	}
+	for (const path of runtime.fixture.topLevel) {
+		argv.push("--ro-bind", join(runtime.rootfs, path), `/${path}`);
+		readonly.push(`/${path}`);
+	}
+	argv.push("--proc", "/proc", "--remount-ro", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+		"--tmpfs", "/home/worker", "--tmpfs", "/run/kit-tmp",
+		role === "implementer" ? "--bind" : "--ro-bind", plan.projection, "/work");
+	if (role === "implementer") {
+		const controls = [...base.projected.keys()].filter((path) => isReadOnlyPath(path, plan.controls));
+		const parents = new Set<string>();
+		for (const path of controls) {
+			for (let parent = dirname(path); parent !== "."; parent = dirname(parent)) parents.add(parent);
+		}
+		// Pin ancestors in place before mounting each control. Writable siblings
+		// stay writable and changes are validated over the whole fenced result.
+		for (const path of [...parents].sort()) argv.push("--bind", join(plan.projection, path), `/work/${path}`);
+		if (runtime.fixture.dependencies && !controls.includes("package-lock.json")) controls.push("package-lock.json");
+		for (const path of controls) {
+			argv.push("--ro-bind", join(plan.projection, path), `/work/${path}`);
+			readonly.push(`/work/${path}`);
+		}
+	} else readonly.push("/work");
+	for (const path of plan.scratch) argv.push("--tmpfs", `/work/${path}`);
+	if (runtime.fixture.dependencies) {
+		argv.push("--ro-bind", join(runtime.rootfs, "work/node_modules"), "/work/node_modules");
+		readonly.push("/work/node_modules");
+	}
+	// Bound argv and the corresponding handshake observation before spawn.
+	if (argv.reduce((size, arg) => size + Buffer.byteLength(arg) + 1, 0) > 512 * 1024) {
+		throw new Error("local mount arguments exceed the supported bound");
+	}
+	argv.push("--remount-ro", "/", "--", "/opt/kit/bin/node", "/opt/kit/helper/main.js",
+		"--protocol=1", `--lease-id=${plan.leaseId}`, `--role=${role}`, "--cwd=/work");
+	return { argv, readonly };
+}
+
+function validateLocalHandshake(
+	value: unknown, hostNamespaces: readonly string[], readonly: readonly string[], runtime: LocalRuntime,
+): void {
+	const proof = (value as { namespaces?: Readonly<Record<string, string>> }).namespaces;
+	if (!proof || LOCAL_NAMESPACE_NAMES.some((name, index) => {
+		const link = proof[name];
+		return typeof link !== "string" || !new RegExp(`^${name}:\\[\\d+\\]$`).test(link) || link === hostNamespaces[index];
+	}) || proof.nodeVersion !== runtime.fixture.nodeVersion || proof.glibc !== runtime.manifest.abi.guestGlibc) {
+		throw new Error("local namespace or Node proof differs from the required isolation");
+	}
+	const mounts = new Set(typeof proof.readonly === "string" ? proof.readonly.split("\n") : []);
+	if (readonly.some((path) => !mounts.has(path))) throw new Error("local namespace is missing a required readonly bind");
 }
 
 export interface CandidateReceipt {

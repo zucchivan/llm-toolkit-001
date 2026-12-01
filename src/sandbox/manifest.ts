@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import archiveFs from "node:fs";
+import archiveFs, { constants } from "node:fs";
 import fs from "node:fs/promises";
-import { dirname, join } from "node:path";
+import type { FileHandle } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { isArrayBuffer, isUint8Array } from "node:util/types";
 import { assertAdmissiblePath, validateProjectPath, type TaskControls } from "../engine/controls.ts";
 import { openSafeDirectory, type SafeDirectory, type SafeReadResult } from "../util/safe-read.ts";
@@ -280,6 +281,131 @@ interface LocalBundleAsset {
 	readonly kind: "file";
 	readonly mode: number;
 	readonly bytes: Uint8Array;
+}
+
+/** Parse an operator-anchored manifest before measuring installed files. */
+export function parseLocalBundleManifest(bytes: Uint8Array, selection: LocalBundleSelection): LocalBundleManifest {
+	assertBundleManifestBytes(bytes);
+	return readLocalBundleManifest(bytes, selection);
+}
+
+/** Verify the complete projected fixture against its separately reviewed lock. */
+export async function verifyLocalFixture(
+	root: string, manifest: LocalBundleManifest, manifestSha256: string, lockPath: string, lockSha256: string,
+): Promise<{ nodeVersion: string; topLevel: readonly string[]; dependencies: boolean }> {
+	if (!isSha256(lockSha256) || await fs.realpath(lockPath) !== lockPath) throw new Error("reviewed fixture lock is required");
+	const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+	const lock = await fs.open(lockPath, flags);
+	let pinned: unknown;
+	try {
+		const info = await lock.stat();
+		if (!info.isFile() || info.uid !== process.getuid!() || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600 || info.size > 4096) {
+			throw new Error("fixture lock is not a private regular file");
+		}
+		const buffer = Buffer.alloc(4097);
+		const { bytesRead } = await lock.read(buffer, 0, buffer.length, 0);
+		const bytes = buffer.subarray(0, bytesRead);
+		if (bytesRead !== info.size || sha256Bytes(bytes) !== lockSha256) throw new Error("fixture lock digest differs from its pin");
+		pinned = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+		assertCanonicalBundle(bytes, pinned);
+	} finally { await lock.close(); }
+
+	if (!hasBundleFields(pinned, ["schemaVersion", "selection"]) || pinned.schemaVersion !== 1 ||
+		!hasBundleFields(pinned.selection, ["bundleVersion", "manifestSha256", "nodeVersion", "inventorySha256"])) {
+		throw new Error("fixture lock has no reviewed selection");
+	}
+	const { bundleVersion, nodeVersion, inventorySha256 } = pinned.selection;
+	const node = manifest.files.find(({ role }) => role === "node");
+	const nodeSource = manifest.sources.find(({ id }) => id === node?.source);
+	if (bundleVersion !== manifest.bundleVersion || pinned.selection.manifestSha256 !== manifestSha256 ||
+		typeof nodeVersion !== "string" || !BUNDLE_VERSION.test(nodeVersion) ||
+		node?.path !== "guest/opt/kit/bin/node" || nodeSource?.version.replace(/^v/, "") !== nodeVersion ||
+		!manifest.files.some((file) => file.role === "helper" && file.path === "guest/opt/kit/helper/main.js")) {
+		throw new Error("fixture identity, Node pin or helper entry differs from the selected bundle");
+	}
+
+	const children = new Map<string, Set<string>>([[".", new Set()]]);
+	const files = new Map<string, LocalBundleFile>();
+	const rows: (readonly (number | string)[])[] = [];
+	for (const file of manifest.files) {
+		if (!file.path.startsWith("guest/")) continue;
+		const path = file.path.slice(6);
+		if (/(?:^|\/)git-core(?:\/|$)/i.test(path) ||
+			(file.mode === 0o755 && /^(?:git(?:-|$)|git\.exe$)/i.test(basename(path))) ||
+			/(?:^|\/)\.(?:ssh|gnupg|aws|docker|git-credentials|netrc|npmrc|pypirc)(?:\/|$)/i.test(path) ||
+			/^(?:dev|proc|sys|tmp|home|run)(?:\/|$)/.test(path) ||
+			(/^work(?:\/|$)/.test(path) && path !== "work/package-lock.json" && !path.startsWith("work/node_modules/"))) {
+			throw new Error("fixture payload conflicts with a reserved mount or contains disallowed tools or credentials");
+		}
+		rows.push([path, file.mode, file.size, file.sha256]);
+		files.set(path, file);
+		for (let child = path; child !== "."; child = dirname(child)) {
+			const parent = dirname(child);
+			let list = children.get(parent);
+			if (!list) children.set(parent, list = new Set());
+			list.add(basename(child));
+		}
+	}
+	for (const dir of children.keys()) rows.push([dir, 0o700]);
+	rows.sort(([a], [b]) => String(a) < String(b) ? -1 : a === b ? 0 : 1);
+	if (sha256Bytes(Buffer.from(JSON.stringify(rows) + "\n")) !== inventorySha256) {
+		throw new Error("fixture inventory differs from the reviewed lock");
+	}
+
+	const handle = await fs.open(root, flags | constants.O_DIRECTORY);
+	try {
+		const { dev } = await handle.stat({ bigint: true });
+		const buffer = Buffer.alloc(64 * 1024);
+		const visit = async (directory: FileHandle, path: string): Promise<void> => {
+			const before = await directory.stat({ bigint: true });
+			const expected = children.get(path)!;
+			assertFixtureMode(before, dev, 0o700);
+			const anchor = `/proc/self/fd/${directory.fd}`;
+			const stream = await fs.opendir(anchor);
+			const seen = new Set<string>();
+			for await (const entry of stream) {
+				if (!expected.has(entry.name) || seen.has(entry.name)) throw new Error("fixture contains an unexpected entry");
+				seen.add(entry.name);
+				const relative = path === "." ? entry.name : `${path}/${entry.name}`;
+				const file = files.get(relative);
+				const child = await fs.open(`${anchor}/${entry.name}`, flags | (file ? 0 : constants.O_DIRECTORY));
+				try {
+					if (!file) await visit(child, relative);
+					else {
+						const info = await child.stat({ bigint: true });
+						assertFixtureMode(info, dev, file.mode);
+						if (!info.isFile() || info.nlink !== 1n || info.size !== BigInt(file.size)) {
+							throw new Error("fixture asset has a different type, link count or size");
+						}
+						const digest = createHash("sha256");
+						let offset = 0;
+						while (offset < file.size) {
+							const { bytesRead } = await child.read(buffer, 0, Math.min(buffer.length, file.size - offset), offset);
+							if (!bytesRead) throw new Error("fixture asset ended early");
+							digest.update(buffer.subarray(0, bytesRead));
+							offset += bytesRead;
+						}
+						const after = await child.stat({ bigint: true });
+						if (digest.digest("hex") !== file.sha256 || info.ctimeNs !== after.ctimeNs || info.mtimeNs !== after.mtimeNs) {
+							throw new Error("fixture asset changed or differs from the bundle");
+						}
+					}
+				} finally { await child.close(); }
+			}
+			const after = await directory.stat({ bigint: true });
+			if (seen.size !== expected.size || before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs) {
+				throw new Error("fixture directory is incomplete or changed during measurement");
+			}
+		};
+		await visit(handle, ".");
+	} finally { await handle.close(); }
+	return { nodeVersion, topLevel: [...children.get(".")!].filter((path) => path !== "work").sort(), dependencies: children.has("work/node_modules") };
+}
+
+function assertFixtureMode(info: import("node:fs").BigIntStats, device: bigint, mode: number): void {
+	if (info.dev !== device || info.uid !== BigInt(process.getuid!()) || Number(info.mode & 0o7777n) !== mode) {
+		throw new Error("fixture asset has an unexpected device, owner or mode");
+	}
 }
 
 /** Validate operator-anchored bytes and a supplied inventory without any I/O. */
@@ -584,7 +710,7 @@ export function validateLocalBundleInventory(abi: unknown, files: unknown, sourc
 	validateBundleFiles(files, new Set(sourceIds));
 }
 
-function assertCanonicalBundle(bytes: Uint8Array, manifest: LocalBundleManifest): void {
+function assertCanonicalBundle(bytes: Uint8Array, manifest: unknown): void {
 	const canonical = JSON.stringify(manifest, (_key, value: unknown) =>
 		isRecord(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => comparePath(a, b))) : value,
 	) + "\n";
