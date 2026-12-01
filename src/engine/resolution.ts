@@ -384,7 +384,7 @@ export async function runResolution(kit: LoopAndLock, request: ResolutionRequest
 	if (!checkpoint.leaseId) {
 		throw new ResolutionRefusal(`task ${task.id} wave ${checkpoint.wave} checkpoint carries no owned workspace identity — recovery cannot be verified; ${remedyRun()}`);
 	}
-	const workspace = await inspectCheckpointedWorkspace(root, identity, task.id, checkpoint.leaseId);
+	const workspace = await inspectCheckpointedWorkspace(root, identity, task.id, checkpoint.leaseId, checkpoint.candidate);
 	if (!prior && workspace.lease !== "absent") {
 		throw new ResolutionRefusal(
 			`task ${task.id} wave ${checkpoint.wave}'s private workspace lease is still present — the wave is not fenced; stop any live writer and rerun \`run\` to finish disposal; ${remedyRun()}`,
@@ -548,10 +548,10 @@ async function recordAcceptTree(
 	const receiptsNow = prior
 		? ((await kit.loop.harness.snapshot(ReceiptsDoc, BACKGROUND_CONTEXT)) ?? { version: 1, events: [] })
 		: receipts;
-	const pinned = (await inspectCheckpointedWorkspace(root, identity, task.id, checkpoint.leaseId!)).candidate;
-	if (pinned !== undefined && pinned !== requestedTree) {
+	const pinned = (await inspectCheckpointedWorkspace(root, identity, task.id, checkpoint.leaseId!, checkpoint.candidate)).candidate;
+	if (pinned !== requestedTree) {
 		throw new ResolutionRefusal(
-			`the retained candidate pin names ${pinned}, not ${requestedTree} — the frozen tree moved; ${remedyRun()}`,
+			`the retained candidate pin names ${pinned ?? "no tree"}, not ${requestedTree} — the frozen tree moved; ${remedyRun()}`,
 		);
 	}
 

@@ -848,7 +848,7 @@ export async function driveTaskWaves(
 		if (!startTree) {
 			if (previousCheckpoint?.stage === "terminal" && previousCheckpoint.outcome === "retry" && previousCheckpoint.candidate) {
 				const leaseId = previousCheckpoint.leaseId;
-				if (!leaseId || (await inspectCheckpointedWorkspace(root, identity, current.id, leaseId)).candidate !== previousCheckpoint.candidate) {
+				if (!leaseId || (await inspectCheckpointedWorkspace(root, identity, current.id, leaseId, previousCheckpoint.candidate)).candidate !== previousCheckpoint.candidate) {
 					throw new RecoveryRequiredError(`retry candidate for ${current.id} does not match its durable pin`);
 				}
 				startTree = previousCheckpoint.candidate;
@@ -863,7 +863,7 @@ export async function driveTaskWaves(
 		try {
 			if (active) {
 				if (!active.leaseId) throw new Error("active checkpoint is missing its owned workspace identity");
-				lease = await resumeTask({ root, oid: startTree }, identity, current.id, active.leaseId, { scopeBaseOid: parent });
+				lease = await resumeTask({ root, oid: startTree }, identity, current.id, active.leaseId, { scopeBaseOid: parent, checkpointedTree: active.candidate });
 			} else {
 				lease = await openTask({ root, oid: startTree }, identity, current.id, { scopeBaseOid: parent });
 			}

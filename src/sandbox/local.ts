@@ -390,10 +390,12 @@ async function readDirectRef(root: string, ref: string): Promise<string | undefi
 
 /** A pending marker distinguishes a local lease from a legacy host workspace on reopen. */
 export async function markLocalCandidate(plan: CandidatePlan): Promise<void> {
+	await candidateRefDirectories(plan);
+	if (await readDirectRef(plan.root, `${plan.ref}-host`)) throw new Error("local candidate conflicts with a host freeze");
 	const marker = `${plan.ref}-local`;
 	const existing = await readDirectRef(plan.root, marker);
 	if (existing === undefined) {
-		await gitBytes(plan.root, [...FSYNC, "update-ref", "--no-deref", marker, plan.baseTree, "0".repeat(plan.baseTree.length)]);
+		await gitBytes(plan.root, [...FSYNC, "-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref", marker, plan.baseTree, "0".repeat(plan.baseTree.length)]);
 	} else if (existing !== plan.baseTree) {
 		throw new Error("local candidate marker conflicts with the prepared lease");
 	}
@@ -401,6 +403,7 @@ export async function markLocalCandidate(plan: CandidatePlan): Promise<void> {
 }
 
 export async function recordLocalCandidateReceipt(plan: CandidatePlan, receipt: CandidateReceipt): Promise<void> {
+	if (await readDirectRef(plan.root, `${plan.ref}-host`)) throw new Error("local candidate conflicts with a host freeze");
 	const marker = `${plan.ref}-local`;
 	const bytes = Buffer.from(JSON.stringify([1, receipt.ref, receipt.tree, receipt.sealDigest]));
 	const oid = await gitText(plan.root, [...FSYNC, "hash-object", "-w", "--no-filters", "--stdin"], { input: bytes });
@@ -412,7 +415,7 @@ export async function recordLocalCandidateReceipt(plan: CandidatePlan, receipt: 
 	await syncCandidateDirectory(join(plan.common, "objects"));
 	const pending = await readDirectRef(plan.root, marker);
 	if (pending === plan.baseTree || pending === undefined) {
-		await gitBytes(plan.root, [...FSYNC, "update-ref", "--no-deref", marker, oid, pending ?? "0".repeat(oid.length)]);
+		await gitBytes(plan.root, [...FSYNC, "-c", "core.logAllRefUpdates=false", "update-ref", "--no-deref", marker, oid, pending ?? "0".repeat(oid.length)]);
 	} else if (pending !== oid) {
 		throw new Error("local candidate receipt marker is missing or conflicting");
 	}
@@ -420,14 +423,22 @@ export async function recordLocalCandidateReceipt(plan: CandidatePlan, receipt: 
 }
 
 /** Shared by engine resume and operator resolution before exposing a candidate. */
-export async function readWorkspaceCandidate(root: string, ref: string): Promise<string | undefined> {
+export async function readWorkspaceCandidate(root: string, ref: string, checkpointedTree?: string): Promise<string | undefined> {
 	const candidate = await readDirectRef(root, ref);
 	const marker = await readDirectRef(root, `${ref}-local`);
-	if (!marker) return candidate;
+	const host = await readDirectRef(root, `${ref}-host`);
+	if (host && marker) throw new Error("candidate has conflicting host and local publication records");
+	if (!marker) {
+		if (host && host !== candidate) throw new Error("host freeze record conflicts with the direct candidate ref");
+		if (candidate && !host && candidate !== checkpointedTree) {
+			throw new Error("candidate is missing a durable receipt or host checkpoint; recovery is required");
+		}
+		return candidate;
+	}
 	if (await gitText(root, ["cat-file", "-t", marker]) !== "blob") {
 		throw new Error("local candidate is missing a durable receipt; recovery is required");
 	}
-	const bytes = await readBlob(root, marker);
+	const bytes = await gitBytes(root, ["cat-file", "blob", marker], { maxOutputBytes: 512 });
 	const objectId = createHash(marker.length === 40 ? "sha1" : "sha256")
 		.update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 	if (objectId !== marker) throw new Error("local candidate receipt object identity mismatch");

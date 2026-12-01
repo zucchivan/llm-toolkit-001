@@ -12,7 +12,7 @@ import type { ProjectPaths } from "./harness.ts";
 import type { ExecArgvCapability } from "./recipe-runner.ts";
 import { assertAdmissiblePath, createTaskControls, isDeniedPath, isReadOnlyPath, type TaskControls } from "./controls.ts";
 import {
-	assertGitOid, diffTrees, gitText, hashBlob, pinObject, readBlob, readRef,
+	assertGitOid, diffTrees, gitBytes, gitText, hashBlob, pinObject, readBlob, readRef,
 	readTreeEntries, resolveTree, writeTreeFromChanges, type GitOid, type GitTreeChange, type GitTreeEntry,
 } from "../util/git-objects.ts";
 
@@ -334,7 +334,7 @@ export async function resumeTask(
 	identity: PlanIdentity,
 	id: string,
 	leaseId: string,
-	options: { scopeBaseOid?: string } = {},
+	options: { scopeBaseOid?: string; checkpointedTree?: string } = {},
 ): Promise<TaskWorkspaceLease> {
 	if (!UUID_RE.test(leaseId)) throw new Error("resumeTask requires the checkpointed lowercase lease UUID");
 	const root = await canonicalRoot(parent.root);
@@ -356,7 +356,7 @@ export async function resumeTask(
 	}
 	const pinnedParent = await readRef(root, `${refBase}/parent`);
 	if (pinnedParent !== parentTree) throw new Error(`checkpointed workspace parent pin is ${pinnedParent ?? "absent"}, not ${parentTree}`);
-	const candidate = await readWorkspaceCandidate(root, `${refBase}/candidate`);
+	const candidate = await readWorkspaceCandidate(root, `${refBase}/candidate`, options.checkpointedTree);
 	if (!privateInfo && !candidate) throw new Error("checkpointed workspace and frozen candidate are both absent; recovery is required");
 	const defaultControls = createTaskControls({ root, targetPaths: [], prdPath: identity.prdPath });
 	const entries = await readTreeEntries(root, parentTree);
@@ -454,7 +454,22 @@ export async function freeze(fencedWorkspace: FencedWorkspace): Promise<FrozenTr
 	// Scope is cumulative from the unchanged integration parent, while progress
 	// above is measured from this wave's start tree.
 	for (const change of await diffTrees(data.root, data.scopeBaseTree, tree)) assertAdmissiblePath(change.path, controls);
-	await pinObject(data.root, `${data.refBase}/candidate`, tree);
+	const ref = `${data.refBase}/candidate`;
+	// Atomically distinguish a host freeze from an unreceipted local publication.
+	await gitBytes(data.root, ["-c", "core.fsync=loose-object,reference", "update-ref", "--stdin"], {
+		input: [
+			"start",
+			"option no-deref",
+			`verify ${ref}-local ${"0".repeat(tree.length)}`,
+			"option no-deref",
+			`create ${ref}-host ${tree}`,
+			"option no-deref",
+			`create ${ref} ${tree}`,
+			"prepare",
+			"commit",
+			"",
+		].join("\n"),
+	});
 	data.frozen = true;
 	return Object.freeze({
 		parentTree: data.parentTree,
@@ -582,6 +597,7 @@ export async function inspectCheckpointedWorkspace(
 	identity: PlanIdentity,
 	taskId: string,
 	leaseId: string,
+	checkpointedTree?: string,
 ): Promise<CheckpointedWorkspaceState> {
 	if (!UUID_RE.test(leaseId)) throw new Error("checkpointed workspace observation requires the recorded lowercase lease UUID");
 	const actual = await canonicalRoot(root);
@@ -599,7 +615,7 @@ export async function inspectCheckpointedWorkspace(
 	if (info && (info.isSymbolicLink() || !info.isDirectory())) {
 		throw new Error("checkpointed workspace path was replaced by a non-directory or symbolic link");
 	}
-	const candidate = await readWorkspaceCandidate(actual, `${refBase}/candidate`);
+	const candidate = await readWorkspaceCandidate(actual, `${refBase}/candidate`, checkpointedTree);
 	return Object.freeze({
 		lease: info ? "present" as const : "absent" as const,
 		...(candidate ? { candidate } : {}),

@@ -834,7 +834,11 @@ receipt. After the host verifies the seal and direct candidate ref and commits
 the journal receipt, it atomically advances `candidate-local` to a receipt
 blob binding the exact candidate ref, tree and seal digest. Engine resume,
 retry and operator resolution check that receipt before consuming the tree.
-Keep both refs and the private state together for recovery.
+Keep both refs and the private state together for recovery. The legacy host
+freeze records its own `candidate-host` ref in the candidate transaction.
+Existing host freezes can reopen using an already recorded engine checkpoint
+for that same tree. A bare ref with neither publication record nor a durable
+engine checkpoint requires recovery.
 
 Use a trusted Git executable and a private copy of the original
 `CandidateInput` JSON outside the checkout. The following commands inspect

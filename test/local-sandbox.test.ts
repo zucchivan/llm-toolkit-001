@@ -860,6 +860,9 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/no durable success proof/);
 			expect((await f.reopen()).record.phase).toBe("recovery-required");
 			expect(f.refs()).toBe(f.input.baseTree);
+			f.git("update-ref", "-d", `${f.ref}-local`);
+			await expect(f.resume().resumeTask()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume().inspect()).rejects.toThrow(/missing a durable receipt/);
 		});
 	});
 
