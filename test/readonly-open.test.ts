@@ -192,7 +192,7 @@ describe("readView harnesses are inert (M0-P02)", () => {
 	it("kit identity is the package version everywhere, and observation never rewrites recorded history", async () => {
 		const pkg = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8")) as { version: string };
 		expect(KIT_VERSION).toBe(pkg.version);
-		expect(readInstalledPiDurableVersion()).toBe("1.6.1");
+		expect(readInstalledPiDurableVersion()).toBe("1.7.0");
 
 		// init's provenance marker agrees with package.json.
 		const markerProject = await prepareDemoProject();

@@ -65,7 +65,7 @@ export async function reopenProject(baked: Baked, configToml?: string): Promise<
 export function demoBudgetToml2(sessionUsd: number): string {
 	return `# test config for breaker tests (rates on every role)
 [engine]
-piDurable = "1.6.1"
+piDurable = "1.7.0"
 maxTurns = 12
 retryLimit = 2
 

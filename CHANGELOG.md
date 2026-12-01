@@ -4,8 +4,8 @@ Manual semver discipline: keep `package.json` version and the newest section in 
 
 ## Unreleased
 
-- Upgrade the pinned Pi SDK packages to 1.6.1. Existing projects should follow
-  the [state and config upgrade steps](docs/api-map.md#upgrade-a-project-from-pi-durable-150).
+- Upgrade the pinned Pi SDK packages to 1.7.0. Existing projects should follow
+  the [state and config upgrade steps](docs/api-map.md#upgrade-a-project-to-pi-durable-170).
 
 - **M1-P03 preparation, not containment release:** fixed interrupted fencing
   recovery and fresh post-reopen fence observations; hardened journal identity

@@ -641,7 +641,7 @@ cd /tmp/m0-demo
 node "$KIT/dist/cli.js" init .
 cat > .orch/config.toml <<'TOML'
 [engine]
-piDurable = "1.6.1"
+piDurable = "1.7.0"
 maxTurns = 12
 retryLimit = 2
 

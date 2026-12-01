@@ -54,7 +54,7 @@ export async function writeConfig(root: string, toml: string): Promise<void> {
 export function demoConfigToml(): string {
 	return `# test config: all three roles on the faux provider
 [engine]
-piDurable = "1.6.1"
+piDurable = "1.7.0"
 maxTurns = 12
 retryLimit = 2
 
