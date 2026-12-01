@@ -538,8 +538,10 @@ P04/P05 cutover remains separately gated on real conformance and packet review.
   `init` and project config cannot select, install or upgrade trusted tools.
 - S4 uses a complete no-follow projection scan and retains a durable seal before
   import. A create-only Git transaction publishes the private lease candidate
-  ref. Receipt recovery verifies the original seal, matching direct ref and
-  journaled Git success. The engine retains delivery ownership, and the
+  ref. Reconstructing a missing receipt requires the original verified seal, a
+  matching direct ref and journaled Git success. A legacy completed journal
+  may reopen by verifying its existing receipt against the retained seal and
+  direct ref. The engine retains delivery ownership, and the
   operator checkout stays intact. [Result publication and recovery](../sandbox/local/README.md#result-publication-contract)
 
 S2 adds the standalone pinned build and verifies the launcher with synthetic
