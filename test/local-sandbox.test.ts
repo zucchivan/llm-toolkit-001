@@ -9,8 +9,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { LeaseLifecycle, type CgroupOps, type LeaseRecord } from "../src/sandbox/lease-lifecycle.ts";
-import { prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
+import { decodeNativeStatus, LeaseLifecycle, type CgroupOps, type LeaseRecord } from "../src/sandbox/lease-lifecycle.ts";
+import { parseLocalBundleManifest, verifyLocalFixture, prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
+import { runLocalLease } from "../src/sandbox/local.ts";
+import { inspectCheckpointedWorkspace, resumeTask } from "../src/engine/workspace.ts";
 import { createTaskControls } from "../src/engine/controls.ts";
 import { createGuestStdioStream, parseGuestHelperArgs } from "../src/sandbox/guest-helper-main.ts";
 import * as safeRead from "../src/util/safe-read.ts";
@@ -300,6 +302,40 @@ describe("complete manifest inventory and delta", () => {
 	});
 });
 
+describe("native launcher status ABI", () => {
+	function status(event: number, pid: number, detail: number) {
+		const bytes = Buffer.alloc(16);
+		bytes.write("KLS1");
+		bytes[4] = 1;
+		bytes[5] = event;
+		bytes.writeInt32LE(pid, 8);
+		bytes.writeInt32LE(detail, 12);
+		return bytes;
+	}
+
+	it("binds terminal status to the one placed child", () => {
+		const placed = decodeNativeStatus(status(1, 42, 0));
+		expect(placed).toEqual({ event: 1, pid: 42, detail: 0 });
+		expect(decodeNativeStatus(status(2, 42, 255), placed.pid).event).toBe(2);
+		expect(decodeNativeStatus(status(4, 42, 9), placed.pid).event).toBe(4);
+		expect(decodeNativeStatus(status(3, 0, 13)).event).toBe(3);
+		for (const bytes of [status(2, 43, 0), status(1, 42, 0), status(3, 0, 13), status(4, 42, 65), status(2, 42, -1)]) {
+			expect(() => decodeNativeStatus(bytes, placed.pid)).toThrow(/transition/);
+		}
+	});
+
+	it("refuses malformed status and events that cannot acknowledge placement", () => {
+		for (const bytes of [status(1, 0, 0), status(1, 42, 1), status(2, 42, 0), status(3, 0, 0)]) {
+			expect(() => decodeNativeStatus(bytes)).toThrow(/transition/);
+		}
+		const reserved = status(1, 42, 0);
+		reserved[6] = 1;
+		for (const bytes of [reserved, reserved.subarray(0, 15), Buffer.alloc(16)]) {
+			expect(() => decodeNativeStatus(bytes)).toThrow(/header/);
+		}
+	});
+});
+
 describe("durable lease lifecycle", () => {
 	async function fixture() {
 		const root = await mkdtemp(join(tmpdir(), "kit-lease-lifecycle-"));
@@ -320,6 +356,24 @@ describe("durable lease lifecycle", () => {
 		const file = join(root, `${id}.json`);
 		await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, "utf8")), ...extra }));
 	}
+	it.skipIf(process.platform !== "linux")("refuses recovery against a native delegation from a different boot", async () => {
+		const f = await fixture();
+		try {
+			const lease = await LeaseLifecycle.create(f.root, "gate", "/delegated", f.cgroups);
+			await changeRecord(f.root, lease.record.id, {
+				native: {
+					boot: "00000000-0000-0000-0000-000000000000", parent: "1:2",
+					launcher: "/opt/kit/bin/kit-local-launcher", targetRoot: "/project", size: 1, digest,
+				},
+			});
+			const reopened = await LeaseLifecycle.reopen(f.root, lease.record.id, f.cgroups);
+			await expect(reopened.createCgroup()).rejects.toThrow(/cannot create a launch gate/);
+			await expect(reopened.beginLaunch()).rejects.toThrow(/requires the fixed launcher/);
+			await expect(reopened.reconcile()).rejects.toThrow(/boot identity changed/);
+			expect(reopened.record.phase).toBe("recovery-required");
+			expect(f.seen).toEqual([]);
+		} finally { await f.cleanup(); }
+	});
 	it("resumes a kill interrupted in durable fencing without a second launch", async () => {
 		const f = await fixture();
 		try {
@@ -507,11 +561,21 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 		const journal = join(state, `${lease.record.id}.json`);
 		const seal = join(state, `${lease.record.id}.seal`);
 		const ref = `refs/kit/${leaseId}/tasks/test-s4/leases/${lease.record.id}/candidate`;
+		const resume = (workspaceBackend?: "host" | "local", checkpointedTree?: string) => {
+			const identity = {
+				planRevision: input.planRevision, definitionSha256: "a".repeat(64), prdSha256: "b".repeat(64),
+				baseCommit: null, baseBranch: null, prdPath: "PRD.md",
+			};
+			return {
+				resumeTask: () => resumeTask({ root: repo, oid: baseTree }, identity, input.taskId, workspaceId, { workspaceBackend, checkpointedTree }),
+				inspect: () => inspectCheckpointedWorkspace(repo, identity, input.taskId, workspaceId, checkpointedTree, workspaceBackend),
+			};
+		};
 		const reopen = () => LeaseLifecycle.reopen(state, lease.record.id, cgroups);
 		const start = async () => { await lease.createCgroup(); await lease.beginLaunch(); };
 		const fenceLease = async () => { await start(); await lease.fence(); };
 		const refs = () => git("for-each-ref", "--format=%(objectname)", ref);
-		return { repo, state, lease, input, projection, journal, seal, ref, git, fence, populated, attach, cgroups, materialize, reopen, start, fenceLease, refs };
+		return { repo, state, lease, input, projection, journal, seal, ref, git, fence, populated, attach, cgroups, materialize, reopen, start, fenceLease, refs, resume };
 	}
 
 	function interruptJournal(path: string, when: (next: LeaseRecord) => boolean, afterRename = false) {
@@ -589,7 +653,7 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 				await f.materialize(path);
 				await rm(join(path, "src", "keep"));
 			})).rejects.toThrow(/differs from its immutable base/);
-			expect(f.git("for-each-ref", "refs/kit")).toBe("");
+			expect(f.git("for-each-ref", "--format=%(refname)", "refs/kit").split("\n").filter((ref) => ref.endsWith("/candidate")).join("\n")).toBe("");
 		});
 	});
 
@@ -613,7 +677,7 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await lease.beginLaunch();
 			await lease.fence();
 			await expect(lease.publishCandidate(input)).rejects.toThrow(/new ignored output/);
-			expect(f.git("for-each-ref", "refs/kit/")).toBe("");
+			expect(f.git("for-each-ref", "--format=%(refname)", "refs/kit").split("\n").filter((ref) => ref.endsWith("/candidate")).join("\n")).toBe("");
 			expect(lease.record.candidateIntent).toBeUndefined();
 		});
 	});
@@ -737,12 +801,20 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 				spy.mockRestore();
 				expect(Boolean(f.refs())).toBe(["after-applied", "before-receipt", "after-receipt", "before-complete"].includes(point));
 				const prior = f.refs();
+				if (prior) {
+					f.git("update-ref", f.ref.replace(/candidate$/, "parent"), f.input.baseTree);
+					await expect(f.resume().resumeTask()).rejects.toThrow(/missing a durable receipt/);
+				}
 				await writeFile(join(f.projection, "src", "keep"), "post-seal change");
 				const reopened = await f.reopen();
 				await expect(reopened.publishCandidate({ ...f.input, taskId: "redirect" })).rejects.toThrow(/binding/);
 				const receipt = await reopened.publishCandidate(f.input);
 				expect(f.git("show", `${receipt.tree}:src/keep`)).toBe("sealed value");
-				if (prior) expect(receipt.tree).toBe(prior);
+				if (prior) {
+					expect(receipt.tree).toBe(prior);
+					expect((await f.resume().resumeTask()).frozenCandidateTree).toBe(prior);
+					expect((await f.resume().inspect()).candidate).toBe(prior);
+				}
 				expect(f.fence).toHaveBeenCalledTimes(2);
 			});
 		},
@@ -835,9 +907,19 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
 			spy.mockRestore();
 			expect(f.refs()).toBe(f.input.baseTree);
+			f.git("update-ref", f.ref.replace(/candidate$/, "parent"), f.input.baseTree);
+			await expect(f.resume().resumeTask()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume().inspect()).rejects.toThrow(/missing a durable receipt/);
 			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/no durable success proof/);
 			expect((await f.reopen()).record.phase).toBe("recovery-required");
 			expect(f.refs()).toBe(f.input.baseTree);
+			f.git("update-ref", "-d", `${f.ref}-local`);
+			await expect(f.resume().resumeTask()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume().inspect()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume("local", f.input.baseTree).resumeTask()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume("local", f.input.baseTree).inspect()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume("host", f.input.baseTree).inspect()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume(undefined, f.input.baseTree).inspect()).resolves.toMatchObject({ candidate: f.input.baseTree });
 		});
 	});
 
@@ -890,7 +972,7 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await lease.beginLaunch();
 			await lease.fence();
 			await expect(lease.publishCandidate(input)).rejects.toThrow(/denied task-tree path/);
-			expect(f.git("for-each-ref", "refs/kit")).toBe("");
+			expect(f.git("for-each-ref", "--format=%(refname)", "refs/kit").split("\n").filter((ref) => ref.endsWith("/candidate")).join("\n")).toBe("");
 			expect((await readdir(f.state)).filter((name) => name.endsWith(".seal"))).toEqual([]);
 		});
 	});
@@ -967,6 +1049,62 @@ function bundleSha256(bytes: string | Uint8Array) {
 function admitTestBundle(bytes: Uint8Array, assets: ReturnType<typeof testBundle>["assets"], pin = bundleSha256(bytes)) {
 	return validateLocalBundle(bytes, assets, { bundleVersion: "0.0.1", manifestSha256: pin });
 }
+
+it.skipIf(process.platform !== "linux" || process.arch !== "x64" || process.getuid?.() === 0)(
+	"refuses unselected, in-project and wrong-byte tools before checkpoint or work",
+	async () => {
+		const directory = await mkdtemp(join(tmpdir(), "kit-local-admission-"));
+		try {
+			const root = join(directory, "project");
+			const rootfs = join(directory, "runtime");
+			const state = join(directory, "state");
+			await mkdir(root);
+			await mkdir(rootfs);
+			const { manifest, assets } = testBundle();
+			const manifestBytes = bundleBytes({ ...manifest, abi: { ...manifest.abi, hostMinGlibc: "2.1" } });
+			const [localLauncher, bwrap, helper] = await Promise.all(["host/launcher", "host/bwrap", "guest/opt/helper/main.js"].map(async (key) => {
+				const asset = assets.find((item) => item.path === key)!;
+				const path = join(directory, key.split("/").at(-1)!);
+				await writeFile(path, asset.bytes, { mode: asset.mode });
+				return path;
+			}));
+			const checkpointBackend = vi.fn(async () => {});
+			const work = vi.fn(async () => {});
+			const input = {
+				targetRoot: root, state, role: "gate" as const, leaseId, timeoutMs: 1000, checkpointBackend,
+				candidate: {
+					planRevision: leaseId, taskId: "test", baseTree: "0".repeat(40), scopeBaseTree: "0".repeat(40),
+					controls: { root, targetPaths: [] },
+				},
+				bundleVersion: manifest.bundleVersion, manifestBytes,
+				fixtureLockPath: join(directory, "fixture.json"), fixtureLockSha256: "0".repeat(64),
+				profile: {
+					version: 1 as const, projects: [],
+					toolchains: { default: { rootfs, manifestSha256: bundleSha256(manifestBytes) } },
+					installation: { localLauncher, bwrap, helper },
+				},
+			};
+			const inside = join(root, "bwrap");
+			await copyFile(bwrap!, inside);
+			for (const [installation, failure] of [
+				[{ localLauncher, helper }, /no trusted installation for bwrap/],
+				[{ localLauncher, bwrap: inside, helper }, /inside the target checkout/],
+			] as const) {
+				await expect(runLocalLease({ ...input, profile: { ...input.profile, installation } }, work))
+					.rejects.toMatchObject({ code: "containment-unavailable", cause: { message: expect.stringMatching(failure) } });
+			}
+			const bytes = await readFile(helper!);
+			bytes[0] ^= 0xff;
+			await writeFile(helper!, bytes);
+			await expect(runLocalLease(input, work)).rejects.toMatchObject({
+				code: "containment-unavailable", cause: { message: expect.stringMatching(/artifact digest/) },
+			});
+			expect(checkpointBackend).not.toHaveBeenCalled();
+			expect(work).not.toHaveBeenCalled();
+			await expect(lstat(state)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally { await rm(directory, { recursive: true, force: true }); }
+	},
+);
 
 describe("offline local bundle validator", () => {
 	it("admits exact canonical bytes and refuses a different manifest anchor", () => {
@@ -2028,6 +2166,29 @@ describe.skipIf(unsupportedSetupTestHost || !publisherPrerequisites.every(archiv
 			}
 			expect(builds[0]).not.toBe(builds[1]);
 		});
+	});
+
+	it("measures the installed fixture on runtime admission and refuses substituted bytes or pins", async () => {
+		const bundle = fixtureBundle();
+		const manifest = parseLocalBundleManifest(bundle.bytes, bundle.selection);
+		await withFixture(async ({ lock, pins, build }) => {
+			const built = build();
+			expect(built.status, built.stderr).toBe(0);
+			const { directory } = JSON.parse(built.stdout);
+			const pin = bundleSha256(bundleBytes(pins));
+			const verify = (lockDigest = pin) => verifyLocalFixture(directory, manifest, bundle.selection.manifestSha256, lock, lockDigest);
+			await expect(verify()).resolves.toMatchObject({ nodeVersion: "0.0.1" });
+			await expect(verify("0".repeat(64))).rejects.toThrow(/lock digest/);
+			const node = join(directory, "opt/kit/bin/node");
+			const orig = await readFile(node);
+			const changed = Buffer.from(orig);
+			changed[0] ^= 0xff;
+			await writeFile(node, changed);
+			await expect(verify()).rejects.toThrow(/asset changed or differs/);
+			await writeFile(node, orig);
+			await writeFile(join(directory, "unexpected"), "extra");
+			await expect(verify()).rejects.toThrow(/unexpected entry/);
+		}, bundle);
 	});
 
 	it("refuses missing, unreviewed and mismatched fixture pins", async () => {

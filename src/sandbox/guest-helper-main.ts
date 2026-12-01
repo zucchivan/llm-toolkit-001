@@ -1,8 +1,12 @@
 /** Standalone stdio entrypoint for the fixed P03 guest helper ABI. */
+import { constants } from "node:fs";
+import { open, readFile, readdir, readlink, statfs } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
 import { once } from "node:events";
 import type { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { BASE_GUEST_ENV } from "./policy.ts";
 import { startGuestHelper } from "./guest-helper.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import type { GuestByteStream, GuestRole } from "./types.ts";
@@ -16,6 +20,9 @@ export interface GuestHelperArgs {
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const ROLES = new Set<GuestRole>(["planner", "implementer", "verifier", "gate", "probe"]);
+export const LOCAL_NAMESPACE_NAMES = ["user", "mnt", "pid", "net", "ipc", "uts", "cgroup"] as const;
+export const LOCAL_CONTROL_LIBRARY = "/opt/kit/lib/libkit_guest_control.so";
+export const LOCAL_CONTROL_MARKER = "KIT_GUEST_CONTROL_LOCKED";
 const MAX_CONTROL_READ = MAX_FRAME_BYTES + 4;
 
 /** Parse the exact argv tail emitted by the trusted host; reject reordering extras and duplicates. */
@@ -89,15 +96,70 @@ export async function runGuestHelperMain(
 	argv: readonly string[],
 	input: Readable,
 	output: Writable,
+	namespaceProof?: Readonly<Record<string, string>>,
 ): Promise<void> {
 	const identity = parseGuestHelperArgs(argv);
-	const helper = startGuestHelper({ stream: createGuestStdioStream(input, output), ...identity });
+	const helper = startGuestHelper({ stream: createGuestStdioStream(input, output), ...identity, namespaceProof });
 	await helper.done;
+}
+
+async function observeLocalNamespace(role: GuestRole): Promise<Record<string, string>> {
+	const env = { ...BASE_GUEST_ENV, PWD: "/work", [LOCAL_CONTROL_MARKER]: "1" };
+	if (process.platform !== "linux" || process.cwd() !== "/work" ||
+		Object.entries(env).some(([name, value]) => name !== "PWD" && process.env[name] !== value) ||
+		Object.keys(process.env).some((name) => !Object.hasOwn(env, name))) {
+		throw new Error("local helper environment or control lock refused");
+	}
+	delete process.env[LOCAL_CONTROL_MARKER];
+
+	const status = await readFile("/proc/self/status", "utf8");
+	for (const capability of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) {
+		if (!new RegExp(`^${capability}:\\s+0+$`, "m").test(status)) throw new Error("local helper retained capabilities");
+	}
+	if (!/^NoNewPrivs:\s+1$/m.test(status)) throw new Error("local helper can gain privileges");
+	const pids = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
+	if (process.pid !== 1 || pids.length !== 1 || pids[0] !== "1" ||
+		Object.keys(networkInterfaces()).some((name) => name !== "lo")) {
+		throw new Error("local helper can observe other processes or network interfaces");
+	}
+	const [proc, work, kit, scratch] = await Promise.all(["/proc", "/work", "/opt/kit", "/tmp"].map((path) => statfs(path)));
+	if (proc?.type !== 0x9fa0 || scratch?.type !== 0x01021994 || kit?.type === 0x63677270 || work?.type === 0x63677270) {
+		throw new Error("local helper mounts are missing or unsafe");
+	}
+	const mounts = await readFile("/proc/self/mountinfo", "utf8");
+	const mounted = new Map(mounts.trimEnd().split("\n").map((line) => {
+		const [head] = line.split(" - ");
+		const fields = head!.split(" ");
+		return [fields[4], fields[5]?.split(",")];
+	}));
+	for (const path of ["/", "/proc", ...(role === "implementer" ? [] : ["/work"])]) {
+		if (!mounted.get(path)?.includes("ro")) throw new Error("local helper readonly mount missing");
+	}
+	for (const path of ["/sys/fs/cgroup/cgroup.procs", "/work/.git", "/work/.orch", "/home/worker/.ssh", "/run/docker.sock"]) {
+		try {
+			const denied = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+			await denied.close();
+			throw new Error("local helper has an undeclared resource");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	const proof = Object.fromEntries(await Promise.all(LOCAL_NAMESPACE_NAMES.map(async (name) =>
+		[name, await readlink(`/proc/self/ns/${name}`)])));
+	const report = process.report.getReport() as { header?: { glibcVersionRuntime?: string } };
+	if (!report.header?.glibcVersionRuntime) throw new Error("local helper must use the reviewed GNU runtime");
+	return {
+		...proof, nodeVersion: process.versions.node, glibc: report.header.glibcVersionRuntime,
+		readonly: [...mounted].filter(([, flags]) => flags?.includes("ro")).map(([path]) => path).join("\n"),
+	};
 }
 
 async function main(): Promise<void> {
 	try {
-		await runGuestHelperMain(process.argv.slice(2), process.stdin, process.stdout);
+		const argv = process.argv.slice(2);
+		const { role } = parseGuestHelperArgs(argv);
+		const namespaceProof = await observeLocalNamespace(role);
+		await runGuestHelperMain(argv, process.stdin, process.stdout, namespaceProof);
 	} catch {
 		// Fixed, bounded diagnostics only. Control stdout remains protocol-only.
 		process.stderr.write("kit guest helper refused startup\n");

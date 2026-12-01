@@ -5,5 +5,10 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
+[lib]
+name = "kit_guest_control"
+path = "src/guest_control.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 libc = "=0.2.189"

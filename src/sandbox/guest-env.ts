@@ -43,6 +43,7 @@ interface GuestEnvOptions {
 	leaseId: string;
 	role: GuestRole;
 	cwd: string;
+	validateHandshake?: (value: unknown) => void;
 }
 
 interface PendingRequest {
@@ -94,6 +95,7 @@ export class GuestEnv implements ExecutionEnv {
 			(final.value as { namespaceId?: unknown }).namespaceId !== this.id) {
 			throw new GuestProtocolError("guest lease handshake returned the wrong namespace");
 		}
+		this.options.validateHandshake?.(final.value);
 	}
 
 	private async receiveLoop(): Promise<void> {

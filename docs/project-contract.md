@@ -547,8 +547,13 @@ P04/P05 cutover remains separately gated on real conformance and packet review.
 S2 adds the standalone pinned build and verifies the launcher with synthetic
 probes on a Linux development host. S3 provides offline composition, archive
 intake and a native installer with receipt recovery. Release evidence, live
-installation, enrollment and fixture verification are pending. The launcher has no production caller and P03
-certification remains open. See [local setup and launcher ABI](../sandbox/local/README.md).
+installation, enrollment and fixture verification are pending. S5 exposes an
+opt-in host adapter that binds the checkpointed UUID to the exact cgroup and
+requires namespace admission before issuing guest operations. The helper uses
+a guest-only library to protect its control process and restrict kernel
+keyrings. Candidate publication requires recorded successful work and native
+revocation and fencing. P03 remains open for real conformance and review.
+[Local setup and launcher ABI](../sandbox/local/README.md)
 
 ## Upgrade & migration notes
 

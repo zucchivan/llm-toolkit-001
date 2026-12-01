@@ -13,6 +13,7 @@ import type {
 } from "../engine/kit.ts";
 import { MAX_CHUNK_BYTES, GuestProtocolError, encodeGuestFrame, parseGuestRequest, readGuestFrame, writeGuestFrame } from "./protocol.ts";
 import type { GuestRequestFrame, GuestWireFailure } from "./protocol.ts";
+import { BASE_GUEST_ENV } from "./policy.ts";
 import { isGuestRole } from "./types.ts";
 import type { GuestByteStream, GuestRole } from "./types.ts";
 
@@ -29,6 +30,8 @@ interface GuestHelperOptions {
 	leaseId: string;
 	role: GuestRole;
 	cwd: string;
+	/** Host compares this trusted startup observation before enabling project traffic. */
+	namespaceProof?: Readonly<Record<string, string>>;
 }
 
 interface GuestHelperHandle {
@@ -55,6 +58,7 @@ export function startGuestHelper(options: GuestHelperOptions): GuestHelperHandle
 
 class GuestHelper {
 	private readonly env: NodeExecutionEnv;
+	private readonly shellEnv: Readonly<Record<string, string>>;
 	private readonly handles = new Map<string, Handle>();
 	private readonly uploads = new Map<string, Upload>();
 	private readonly inFlight = new Map<string, InFlight>();
@@ -70,7 +74,8 @@ class GuestHelper {
 	constructor(private readonly options: GuestHelperOptions) {
 		// This construction intentionally has no cwd fallback, PATH lookup,
 		// configurable shell, or caller-selected environment.
-		this.env = new NodeExecutionEnv({ cwd: options.cwd, shellPath: GUEST_SHELL_PATH, shellEnv: GUEST_SHELL_ENV });
+		this.shellEnv = options.namespaceProof ? { ...BASE_GUEST_ENV, TMPDIR: GUEST_SHELL_ENV.TMPDIR } : GUEST_SHELL_ENV;
+		this.env = new NodeExecutionEnv({ cwd: options.cwd, shellPath: GUEST_SHELL_PATH, shellEnv: this.shellEnv });
 	}
 
 	async run(): Promise<void> {
@@ -88,7 +93,10 @@ class GuestHelper {
 			}
 			this.seenRequestIds.add(hello.id);
 			this.phase = "active";
-			await this.sendFinal(hello.id, { namespaceId: `guest-v1:${this.options.leaseId}` });
+			await this.sendFinal(hello.id, {
+				namespaceId: `guest-v1:${this.options.leaseId}`,
+				...(this.options.namespaceProof ? { namespaces: this.options.namespaceProof } : {}),
+			});
 			while (this.phase === "active") {
 				const raw = await readGuestFrame(this.options.stream);
 				if (raw === undefined) break;
@@ -273,7 +281,7 @@ class GuestHelper {
 		}
 		const options = validateExecOptions(args.options, cwd);
 		const safeEnvironment = {
-			...(options.inheritEnv === false ? {} : GUEST_SHELL_ENV),
+			...(options.inheritEnv === false ? {} : this.shellEnv),
 			...(options.env ?? {}),
 		};
 		const perStream = new Map<string, { bytes: number; newlines: number; endsWithNewline: boolean }>();

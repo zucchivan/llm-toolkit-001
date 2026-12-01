@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exec } from "../src/util/exec.ts";
 import { createTaskControls, isTargetPath, matchesPath } from "../src/engine/controls.ts";
-import { discard, diffTaskTrees, fenceWorkspace, freeze, materializeRead, openTask } from "../src/engine/workspace.ts";
+import { discard, diffTaskTrees, fenceWorkspace, freeze, materializeRead, openTask, resumeTask } from "../src/engine/workspace.ts";
 import { readBlob, readTreeEntries } from "../src/util/git-objects.ts";
 import type { PlanIdentity } from "../src/engine/plans.ts";
 
@@ -87,6 +87,8 @@ describe("immutable task-tree workspaces", () => {
 		expect(await readBlob(root, rows.find((row) => row.path === "src/new.bin")!.oid)).toEqual(Buffer.from([0, 255, 1]));
 		const privateRefs = await exec(["git", "for-each-ref", "--format=%(refname)", "refs/kit"], { cwd: root, timeoutMs: 10_000 });
 		expect(privateRefs.stdout).toContain("/candidate");
+		expect(privateRefs.stdout).toContain("/candidate-host");
+		expect((await resumeTask({ root, oid: head }, identity, "task-1", lease.id)).frozenCandidateTree).toBe(candidate.tree);
 		expect((await exec(["git", "branch", "--list", "kit/*"], { cwd: root, timeoutMs: 10_000 })).stdout).toBe("");
 		expect((await exec(["git", "gc", "--prune=now"], { cwd: root, timeoutMs: 30_000 })).code).toBe(0);
 		expect((await readTreeEntries(root, candidate.tree)).some((row) => row.path === "src/new.bin")).toBe(true);

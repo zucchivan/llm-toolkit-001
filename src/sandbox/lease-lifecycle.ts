@@ -1,16 +1,33 @@
+import { spawn } from "node:child_process";
+import { validateTrustedExecutableFile } from "./host-profile.ts";
+import type { Readable, Writable } from "node:stream";
+import type { FileHandle } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { constants, readFileSync } from "node:fs";
-import fs, { lstat, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import fs, { lstat, mkdir, open, readFile, realpath, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
-	buildCandidateTree, candidatePlan, createCandidateRef, directoryIdentity, readCandidateRef,
-	readCandidateSeal, requireSettledCandidateRef, stageCandidateSeal, syncCandidateDirectory, syncCandidateRef, verifyCandidateProjection,
-	type CandidateBinding, type CandidateInput, type CandidateIntent, type CandidateReceipt,
+	buildCandidateTree, candidatePlan, createCandidateRef, directoryIdentity, markLocalCandidate, readCandidateRef, recordLocalCandidateReceipt,
+	readCandidateSeal, requireSettledCandidateRef, stageCandidateSeal, syncCandidateDirectory, syncCandidateRef, verifyCandidateProjection, verifySelectedLocalFile,
+	type CandidateBinding, type CandidateInput, type CandidateIntent, type CandidateReceipt, type LocalRuntime,
 } from "./local.ts";
 
 export type LeasePhase = "intent" | "cgroup-created" | "launching" | "attached" | "fencing" | "fenced" | "importing" | "imported" | "complete" | "not-launched" | "recovery-required";
 export type LeaseRole = "planner" | "implementer" | "verifier" | "gate" | "probe";
+type NativeIntent = Readonly<{
+	boot: string;
+	parent: string;
+	launcher: string;
+	targetRoot: string;
+	size: number;
+	digest: string;
+	child?: string;
+	gate?: string;
+	gateBirth?: string;
+	completed?: true;
+}>;
+
 export interface LeaseRecord {
 	version: 1;
 	id: string;
@@ -19,6 +36,7 @@ export interface LeaseRecord {
 	sequence: number;
 	createdAt: number;
 	cgroupPath: string;
+	native?: NativeIntent;
 	manifestDigest?: string;
 	resultDigest?: string;
 	recoveryReason?: string;
@@ -54,7 +72,7 @@ const NEXT: Readonly<Record<LeasePhase, readonly LeasePhase[]>> = {
 
 /** Durable host journal. Guest input is never accepted as a phase or fence observation. */
 export class LeaseLifecycle {
-	private constructor(private readonly root: string, private recordValue: LeaseRecord, private readonly cgroups: CgroupOps) {}
+	private constructor(private readonly root: string, private recordValue: LeaseRecord, private readonly cgroups: CgroupOps, private readonly native?: LocalRuntime) {}
 	get record(): Readonly<LeaseRecord> { return Object.freeze(structuredClone(this.recordValue)); }
 
 	/** A supplied ID is the already checkpointed host task workspace UUID. */
@@ -74,19 +92,100 @@ export class LeaseLifecycle {
 		return new LeaseLifecycle(root, record, cgroups);
 	}
 
+	static async createNative(root: string, role: LeaseRole, id: string, runtime: LocalRuntime): Promise<LeaseLifecycle> {
+		if (!UUID_V4.test(id) || !isRole(role) || !isCanonicalAbsolutePath(root)) throw new Error("invalid native lease intent");
+		const cgroupParent = delegatedCgroupParent();
+		const parent = await openCgroupDirectory(cgroupParent);
+		let native: NativeIntent;
+		try {
+			const launcher = runtime.manifest.files.find((entry) => entry.role === "launcher");
+			if (!launcher) throw new Error("native launcher pin is missing");
+			native = {
+				boot: bootId(), parent: await descriptorIdentity(parent), launcher: runtime.launcher,
+				targetRoot: runtime.targetRoot, size: launcher.size, digest: launcher.sha256,
+			};
+		} finally { await parent.close(); }
+		await ensurePrivateDirectory(root);
+		if (await realpath(root) !== root) throw new Error("native lease state requires a canonical journal directory");
+		const record: LeaseRecord = {
+			version: 1, id, role, phase: "intent", sequence: 0, createdAt: Date.now(), cgroupPath: join(cgroupParent, `kit-${id}`), native,
+		};
+		await withLeaseOwner(id, () => persist(join(root, `${id}.json`), record, true));
+		return new LeaseLifecycle(root, record, new LinuxCgroupOps(), runtime);
+	}
+
 	async createCgroup(): Promise<void> {
 		await this.withOwner(async () => {
 			this.requirePhase("intent");
-			await this.cgroups.create(this.recordValue.cgroupPath);
-			await this.advance("cgroup-created");
+			if (this.recordValue.native) {
+				if (!this.native) throw new Error("a reopened native lease cannot create a launch gate");
+				const native = await prepareNativeCgroup(this.root, this.recordValue);
+				await this.advance("cgroup-created", { native });
+			} else {
+				await this.cgroups.create(this.recordValue.cgroupPath);
+				await this.advance("cgroup-created");
+			}
 		});
 	}
 
-	async beginLaunch(): Promise<void> { await this.withOwner(() => this.advance("launching")); }
+	async beginLaunch(): Promise<void> {
+		await this.withOwner(() => {
+			if (this.recordValue.native) throw new Error("native lease requires the fixed launcher");
+			return this.advance("launching");
+		});
+	}
+
+	/** The trusted caller builds Bubblewrap argv and performs namespace admission before writing RPC requests. */
+	async runNative<T>(
+		argv: readonly string[], timeoutMs: number,
+		run: (io: NativeLeaseIO) => Promise<T>,
+	): Promise<T> {
+		if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new Error("invalid native lease timeout");
+		const args = [...argv];
+		return await this.withOwner(async () => {
+			this.requirePhase("cgroup-created");
+			const runtime = this.native;
+			if (!runtime || !this.recordValue.native) throw new Error("native launch requires its retained runtime");
+			if (this.recordValue.role === "implementer" && !this.recordValue.candidateBinding) {
+				throw new Error("native implementer requires a bound candidate projection");
+			}
+			const launcher = await this.verifyNativeLauncher();
+			const bwrap = runtime.manifest.files.find((entry) => entry.role === "bwrap");
+			if (!bwrap) throw new Error("native Bubblewrap pin is missing");
+			await verifySelectedLocalFile(runtime.bwrap, bwrap);
+			await this.advance("launching");
+			let admission: Promise<void> | undefined;
+			try {
+				const result = await withNativeDescriptors(this.root, this.recordValue, (cgroup, gate) =>
+					runNativeLauncher(launcher, runtime.bwrap, args, cgroup, gate, timeoutMs, async (io) => {
+						const result = await run({
+							...io,
+							admit: async () => {
+								io.signal.throwIfAborted();
+								if (admission) throw new Error("native lease admission is single-use");
+								admission = this.advance("attached");
+								await admission;
+								io.signal.throwIfAborted();
+							},
+						});
+						if (!admission) throw new Error("native lease did not complete namespace admission");
+						await admission;
+						return result;
+					}));
+				await this.save({ native: { ...this.recordValue.native!, completed: true } });
+				return result;
+			} finally {
+				await admission?.catch(() => undefined);
+				// Reload after an uncertain attach journal rename.
+				this.recordValue = await loadRecord(this.root, this.recordValue.id);
+				await this.fenceOwned(5_000);
+			}
+		});
+	}
 	async attach(pid: number): Promise<void> {
 		await this.withOwner(async () => {
 			this.requirePhase("launching");
-			if (this.recordValue.candidateBinding) throw new Error("candidate leases require the native placement gate");
+			if (this.recordValue.native || this.recordValue.candidateBinding) throw new Error("candidate leases require the native placement gate");
 			if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("invalid launcher pid");
 			await this.cgroups.writePid(this.recordValue.cgroupPath, pid);
 			await this.advance("attached");
@@ -97,7 +196,7 @@ export class LeaseLifecycle {
 	async prepareCandidate(input: CandidateInput, materialize: (projection: string) => Promise<void>): Promise<string> {
 		return await this.withOwner(async () => {
 			this.requirePhase("intent");
-			if (process.platform !== "linux" || this.recordValue.role !== "implementer" || this.recordValue.candidateBinding || !this.cgroups.revokeAndFence) {
+			if (process.platform !== "linux" || this.recordValue.role !== "implementer" || this.recordValue.candidateBinding || (this.recordValue.native ? !this.native : !this.cgroups.revokeAndFence)) {
 				throw new Error("candidate preparation requires a fresh implementer lease and a native revocation gate");
 			}
 			const plan = await candidatePlan(this.root, this.recordValue.id, input);
@@ -107,6 +206,7 @@ export class LeaseLifecycle {
 			await assertPrivateDirectory(plan.projection);
 			if (await directoryIdentity(plan.projection) !== projection) throw new Error("candidate projection identity changed during preparation");
 			await verifyCandidateProjection(plan);
+			await markLocalCandidate(plan);
 			await this.save({ candidateBinding: { digest: plan.digest, projection } });
 			return plan.projection;
 		});
@@ -116,7 +216,8 @@ export class LeaseLifecycle {
 	async publishCandidate(input: CandidateInput): Promise<CandidateReceipt> {
 		return await this.withOwner(async () => {
 			const { id, phase, candidateBinding: binding } = this.recordValue;
-			if (!binding || !["fenced", "importing", "imported", "complete"].includes(phase)) {
+			if (!binding || !["fenced", "importing", "imported", "complete"].includes(phase) ||
+				(this.recordValue.native && !this.recordValue.native.completed)) {
 				throw new Error(`cannot publish candidate in lease phase ${phase}`);
 			}
 			const plan = await candidatePlan(this.root, id, input);
@@ -172,11 +273,16 @@ export class LeaseLifecycle {
 				await this.advance("imported", { manifestDigest: sealed.manifest.digest, resultDigest: receipt.sealDigest });
 			}
 			if (this.recordValue.phase === "imported") await this.advance("complete");
+			await recordLocalCandidateReceipt(plan, receipt);
 			return Object.freeze(receipt);
 		});
 	}
 
 	private async revokeCandidate(): Promise<void> {
+		if (this.recordValue.native) {
+			await this.revokeNative();
+			return;
+		}
 		if (!this.cgroups.revokeAndFence) throw new Error("candidate lease requires the native revocation gate");
 		await this.cgroups.revokeAndFence(this.recordValue.cgroupPath);
 		if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("candidate cgroup is populated after revocation");
@@ -199,10 +305,10 @@ export class LeaseLifecycle {
 		// the same child is safe and required after an interrupted fence.
 		if (this.recordValue.phase !== "fencing") await this.advance("fencing");
 		try {
-			if (this.recordValue.candidateBinding) await this.revokeCandidate();
+			if (this.recordValue.native || this.recordValue.candidateBinding) await this.revokeCandidate();
 			else await this.cgroups.kill(this.recordValue.cgroupPath);
 			const deadline = Date.now() + maxWaitMs;
-			while (await this.cgroups.populated(this.recordValue.cgroupPath)) {
+			while (!this.recordValue.native && await this.cgroups.populated(this.recordValue.cgroupPath)) {
 				if (Date.now() >= deadline) throw new Error("cgroup remained populated after cgroup.kill");
 				await new Promise((r) => setTimeout(r, 20));
 			}
@@ -211,6 +317,31 @@ export class LeaseLifecycle {
 			throw error;
 		}
 		await this.advance("fenced");
+	}
+
+	private async verifyNativeLauncher(): Promise<string> {
+		const binding = this.recordValue.native;
+		if (!binding) throw new Error("native launcher binding is missing");
+		await validateTrustedExecutableFile(binding.launcher, "localLauncher", { targetRoot: binding.targetRoot });
+		await verifySelectedLocalFile(binding.launcher, { size: binding.size, mode: 0o755, sha256: binding.digest });
+		return binding.launcher;
+	}
+
+	private async revokeNative(): Promise<void> {
+		const launcher = await this.verifyNativeLauncher();
+		await withNativeDescriptors(this.root, this.recordValue, async (cgroup, gate) => {
+			const child = spawn(launcher, [...NATIVE_ARGS, "--fence"], {
+				cwd: "/", env: {}, stdio: ["ignore", "ignore", "ignore", cgroup.fd, "ignore", "ignore", gate.fd],
+			});
+			child.on("error", () => { /* Close reports the unsuccessful spawn. */ });
+			const timer = setTimeout(() => child.kill("SIGKILL"), 12_000);
+			try {
+				if (await new Promise<number | null>((done) => child.once("close", done)) !== 0 ||
+					await nativePopulated(cgroup) || (await readGate(gate))[4] !== 3) {
+					throw new Error("native revoke-and-fence did not confirm an empty revoked lease");
+				}
+			} finally { clearTimeout(timer); }
+		});
 	}
 
 	async beginImport(): Promise<void> {
@@ -233,7 +364,13 @@ export class LeaseLifecycle {
 
 	async complete(): Promise<void> {
 		await this.withOwner(async () => {
-			this.requireLegacyImport();
+			if (this.recordValue.native) {
+				if (this.recordValue.role === "implementer" || !this.recordValue.native.completed) {
+					throw new Error("native lease has no completed read-only operation");
+				}
+				this.requirePhase("fenced");
+				await this.requireCurrentFence();
+			} else this.requireLegacyImport();
 			await this.advance("complete");
 		});
 	}
@@ -241,7 +378,20 @@ export class LeaseLifecycle {
 	async reconcile(): Promise<Readonly<LeaseRecord>> {
 		return await this.withOwner(async () => {
 			const phase = this.recordValue.phase;
-			if (phase === "intent" || phase === "cgroup-created") {
+			if (this.recordValue.native && (phase === "intent" || phase === "cgroup-created")) {
+				try {
+					if (phase === "cgroup-created") await this.revokeNative();
+					else await withNativeParent(this.recordValue, async (parent) => {
+						const child = await lstat(descriptorChild(parent, basename(this.recordValue.cgroupPath)))
+							.catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? undefined : Promise.reject(error));
+						if (child) throw new Error("native cgroup exists without a durable identity");
+					});
+					await this.advance("not-launched");
+				} catch (error) {
+					await this.markRecovery("native pre-launch observations are uncertain");
+					throw error;
+				}
+			} else if (phase === "intent" || phase === "cgroup-created") {
 				const exists = await lstat(this.recordValue.cgroupPath).then(() => true, (e: NodeJS.ErrnoException) => e.code === "ENOENT" ? false : Promise.reject(e));
 				if (!exists) await this.advance("not-launched");
 				else await this.markRecovery("cgroup exists without a trusted launch acknowledgement");
@@ -270,6 +420,7 @@ export class LeaseLifecycle {
 
 	async removeFencedCgroup(): Promise<void> {
 		await this.withOwner(async () => {
+			if (this.recordValue.native) throw new Error("native lease resources are retained for operator recovery");
 			if (this.recordValue.phase !== "complete" && this.recordValue.phase !== "not-launched") throw new Error("cannot remove cgroup before terminal lifecycle state");
 			if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("cannot remove populated lease cgroup");
 			await this.cgroups.remove(this.recordValue.cgroupPath);
@@ -277,7 +428,7 @@ export class LeaseLifecycle {
 	}
 
 	private requireLegacyImport(): void {
-		if (this.recordValue.candidateBinding) throw new Error("candidate leases require sealed candidate publication");
+		if (this.recordValue.native || this.recordValue.candidateBinding) throw new Error("candidate leases require sealed candidate publication");
 	}
 
 	private async withOwner<T>(run: () => Promise<T>): Promise<T> {
@@ -285,13 +436,17 @@ export class LeaseLifecycle {
 		return await withLeaseOwner(id, async () => {
 			await assertPrivateDirectory(this.root);
 			this.recordValue = await loadRecord(this.root, id);
+			if (this.recordValue.native && await realpath(this.root) !== this.root) {
+				throw new Error("native lease state is not canonical");
+			}
 			return await run();
 		});
 	}
 
 	private async requireCurrentFence(): Promise<void> {
 		try {
-			if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("lease cgroup is populated after recorded fence");
+			if (this.recordValue.native) await this.revokeNative();
+			else if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("lease cgroup is populated after recorded fence");
 		} catch (error) {
 			await this.markRecovery(`fence observation failed: ${(error as Error).message}`);
 			throw error;
@@ -308,6 +463,230 @@ export class LeaseLifecycle {
 		const next = { ...this.recordValue, ...extra, sequence: this.recordValue.sequence + 1 };
 		await persist(join(this.root, `${next.id}.json`), next);
 		this.recordValue = next;
+	}
+}
+
+export interface NativeLeaseIO {
+	readonly input: Readable;
+	readonly output: Writable;
+	readonly signal: AbortSignal;
+	admit(): Promise<void>;
+}
+
+const NATIVE_ARGS = ["--protocol=1", "--cgroup-fd=3", "--gate-fd=6"];
+const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const CGROUP2_MAGIC = 0x63677270;
+const DIRECTORY_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const GATE_FLAGS = constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+function bootId(): string {
+	const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+	if (!BOOT_ID.test(boot)) throw new Error("host boot identity is unavailable");
+	return boot;
+}
+
+function isIdentity(value: unknown): value is string {
+	return typeof value === "string" && /^\d{1,20}:\d{1,20}$/.test(value);
+}
+
+function descriptorChild(directory: FileHandle, name: string): string {
+	return `/proc/self/fd/${directory.fd}/${name}`;
+}
+
+async function descriptorIdentity(handle: FileHandle): Promise<string> {
+	const { dev, ino } = await handle.stat({ bigint: true });
+	return `${dev}:${ino}`;
+}
+
+async function openCgroupDirectory(path: string): Promise<FileHandle> {
+	const handle = await open(path, DIRECTORY_FLAGS);
+	try {
+		if ((await statfs(`/proc/self/fd/${handle.fd}`)).type !== CGROUP2_MAGIC) throw new Error("native cgroup is not on cgroup v2");
+		return handle;
+	} catch (error) {
+		await handle.close();
+		throw error;
+	}
+}
+
+async function withNativeParent<T>(record: LeaseRecord, run: (parent: FileHandle) => Promise<T>): Promise<T> {
+	const path = dirname(record.cgroupPath);
+	if (!record.native || record.native.boot !== bootId() || path !== delegatedCgroupParent() || await realpath(path) !== path) {
+		throw new Error("delegated cgroup parent or boot identity changed");
+	}
+	const parent = await openCgroupDirectory(path);
+	try {
+		if (await descriptorIdentity(parent) !== record.native.parent) throw new Error("delegated cgroup parent was replaced");
+		return await run(parent);
+	} finally { await parent.close(); }
+}
+
+function gatePath(root: string, id: string): string { return join(root, `${id}.gate`); }
+
+async function prepareNativeCgroup(root: string, record: LeaseRecord): Promise<NativeIntent> {
+	return await withNativeParent(record, async (parent) => {
+		const path = descriptorChild(parent, basename(record.cgroupPath));
+		await mkdir(path, { mode: 0o700 });
+		const cgroup = await openCgroupDirectory(path);
+		try {
+			const { dev, ino } = await cgroup.stat({ bigint: true });
+			const bytes = Buffer.alloc(24);
+			bytes.write("KLG1");
+			bytes[4] = 1;
+			bytes.writeBigUInt64LE(dev, 8);
+			bytes.writeBigUInt64LE(ino, 16);
+			const gate = await open(gatePath(root, record.id), GATE_FLAGS | constants.O_CREAT | constants.O_EXCL, 0o600);
+			try {
+				await gate.writeFile(bytes);
+				await gate.sync();
+				await syncCandidateDirectory(root);
+				await readGate(gate);
+				const { birthtimeNs } = await gate.stat({ bigint: true });
+				if (birthtimeNs <= 0n) throw new Error("native launch gate creation identity is unavailable");
+				return { ...record.native!, child: `${dev}:${ino}`, gate: await descriptorIdentity(gate), gateBirth: String(birthtimeNs) };
+			} finally { await gate.close(); }
+		} finally { await cgroup.close(); }
+	});
+}
+
+async function readGate(gate: FileHandle): Promise<Buffer> {
+	const info = await gate.stat();
+	const bytes = Buffer.alloc(24);
+	if (!info.isFile() || info.uid !== process.geteuid?.() || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600 ||
+		info.size !== 24 || (await gate.read(bytes, 0, bytes.length, 0)).bytesRead !== 24 ||
+		bytes.toString("ascii", 0, 4) !== "KLG1" || ![1, 2, 3].includes(bytes[4]!) || bytes.subarray(5, 8).some(Boolean)) {
+		throw new Error("native launch gate is malformed");
+	}
+	return bytes;
+}
+
+async function withNativeDescriptors<T>(
+	root: string, record: LeaseRecord, run: (cgroup: FileHandle, gate: FileHandle) => Promise<T>,
+): Promise<T> {
+	return await withNativeParent(record, async (parent) => {
+		const cgroup = await openCgroupDirectory(descriptorChild(parent, basename(record.cgroupPath)));
+		try {
+			const binding = record.native!;
+			if (await descriptorIdentity(cgroup) !== binding.child) throw new Error("native lease cgroup was replaced");
+			const gate = await open(gatePath(root, record.id), GATE_FLAGS);
+			try {
+				if (await descriptorIdentity(gate) !== binding.gate ||
+					String((await gate.stat({ bigint: true })).birthtimeNs) !== binding.gateBirth) {
+					throw new Error("native lease gate was replaced");
+				}
+				const bytes = await readGate(gate);
+				if (`${bytes.readBigUInt64LE(8)}:${bytes.readBigUInt64LE(16)}` !== binding.child) {
+					throw new Error("native lease gate belongs to another cgroup");
+				}
+				return await run(cgroup, gate);
+			} finally { await gate.close(); }
+		} finally { await cgroup.close(); }
+	});
+}
+
+async function nativePopulated(cgroup: FileHandle): Promise<boolean> {
+	const events = await open(descriptorChild(cgroup, "cgroup.events"), constants.O_RDONLY | constants.O_NOFOLLOW);
+	try {
+		const buffer = Buffer.alloc(4097);
+		const { bytesRead } = await events.read(buffer, 0, buffer.length, 0);
+		const text = buffer.toString("ascii", 0, bytesRead);
+		const lines = text.split("\n").filter((line) => line.startsWith("populated "));
+		if (bytesRead >= buffer.length || !text.endsWith("\n") || lines.length !== 1 || !/^populated [01]$/.test(lines[0]!)) {
+			throw new Error("native cgroup population is uncertain");
+		}
+		return lines[0] === "populated 1";
+	} finally { await events.close(); }
+}
+
+/** Decode the trusted supervisor channel independently of guest stdio. */
+export function decodeNativeStatus(record: Buffer, placedPid?: number): { event: number; pid: number; detail: number } {
+	if (record.length !== 16 || record.toString("ascii", 0, 4) !== "KLS1" || record[4] !== 1 || record.readUInt16LE(6) !== 0) {
+		throw new Error("invalid native launcher status header");
+	}
+	const event = record[5]!;
+	const pid = record.readInt32LE(8);
+	const detail = record.readInt32LE(12);
+	const valid = placedPid === undefined
+		? (event === 1 && pid > 1 && detail === 0) || (event === 3 && pid === 0 && detail > 0)
+		: pid === placedPid && ((event === 2 && detail >= 0 && detail <= 255) ||
+			(event === 3 && detail > 0) || (event === 4 && detail > 0 && detail <= 64));
+	if (!valid) throw new Error("invalid native launcher status transition");
+	return { event, pid, detail };
+}
+
+async function runNativeLauncher<T>(
+	launcher: string, bwrap: string, args: readonly string[], cgroup: FileHandle, gate: FileHandle, timeoutMs: number,
+	run: (io: Omit<NativeLeaseIO, "admit">) => Promise<T>,
+): Promise<T> {
+	const child = spawn(launcher, [...NATIVE_ARGS, "--", bwrap, ...args], {
+		cwd: "/", env: {}, stdio: ["pipe", "pipe", "pipe", cgroup.fd, "pipe", "pipe", gate.fd],
+	});
+	// Node's tuple typing describes only the first two extra descriptors.
+	const stdio: readonly (Readable | Writable | null | undefined)[] = child.stdio;
+	const status = stdio[4] as Readable;
+	const owner = stdio[5] as Writable;
+	const abort = new AbortController();
+	const fail = (reason: unknown) => abort.abort(reason);
+	const timer = setTimeout(() => fail(new Error("native lease timed out")), timeoutMs);
+	const closed = new Promise<void>((done) => child.once("close", () => done()));
+	child.on("error", fail);
+	owner.on("error", fail);
+	owner.on("close", () => fail(new Error("native owner channel closed")));
+	child.stdin!.on("error", fail);
+	child.stdin!.on("finish", () => fail(new Error("native guest control input closed")));
+	child.stdout!.on("error", fail);
+	child.stdout!.on("end", () => fail(new Error("native guest control output closed")));
+	child.stderr!.on("error", fail);
+	child.stderr!.resume(); // Drain diagnostics with constant memory.
+	let resolvePlacement!: () => void;
+	const placed = new Promise<void>((resolve) => { resolvePlacement = resolve; });
+	let placedPid: number | undefined;
+	const observe = async () => {
+		let partial = Buffer.alloc(0);
+		let terminal = false;
+		for await (const bytes of status) {
+			if (terminal || partial.length + bytes.length > (placedPid === undefined ? 32 : 16)) {
+				throw new Error("native launcher status exceeded its bound");
+			}
+			partial = Buffer.concat([partial, bytes]);
+			while (partial.length >= 16) {
+				if (terminal) throw new Error("extra native launcher status");
+				const row = decodeNativeStatus(partial.subarray(0, 16), placedPid);
+				partial = partial.subarray(16);
+				if (row.event === 1) placedPid = row.pid;
+				else terminal = true;
+			}
+			if (terminal) throw new Error("native launcher terminated before lease completion");
+			if (placedPid !== undefined) resolvePlacement();
+		}
+		throw new Error("native launcher status closed before lease completion");
+	};
+	void observe().catch(fail);
+	const lost = new Promise<never>((_, reject) => {
+		const onAbort = () => reject(abort.signal.reason);
+		abort.signal.addEventListener("abort", onAbort, { once: true });
+		if (abort.signal.aborted) onAbort();
+	});
+	try {
+		await Promise.race([placed, lost]);
+		if ((await readGate(gate))[4] !== 2 || !await nativePopulated(cgroup)) {
+			throw new Error("native placement did not leave a spent gate and populated cgroup");
+		}
+		abort.signal.throwIfAborted();
+		const result = await Promise.race([run({ input: child.stdout!, output: child.stdin!, signal: abort.signal }), lost]);
+		abort.signal.throwIfAborted();
+		return result;
+	} finally {
+		clearTimeout(timer);
+		owner.destroy();
+		child.stdin!.destroy();
+		child.stdout!.destroy();
+		status.destroy();
+		fail(new Error("native lease transport closed"));
+		// Owner EOF drives the native fence. The lifecycle also invokes --fence
+		// independently even if the original supervisor failed or was killed.
+		const reap = setTimeout(() => child.kill("SIGKILL"), 12_000);
+		void closed.then(() => clearTimeout(reap));
 	}
 }
 
@@ -379,7 +758,22 @@ async function persist(path: string, value: LeaseRecord, createOnly = false): Pr
 }
 
 async function loadRecord(root: string, id: string): Promise<LeaseRecord> {
-	return decodeRecord(JSON.parse(await readFile(join(root, `${id}.json`), "utf8")), id);
+	const file = await open(join(root, `${id}.json`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const info = await file.stat({ bigint: true });
+		const buffer = Buffer.alloc(32 * 1024);
+		if (!info.isFile() || info.nlink !== 1n || Number(info.mode & 0o7777n) !== 0o600 ||
+			(process.getuid && info.uid !== BigInt(process.getuid())) ||
+			info.size < 1n || info.size >= BigInt(buffer.length)) {
+			throw new Error("lease journal must be a bounded private regular file");
+		}
+		const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+		const after = await file.stat({ bigint: true });
+		if (BigInt(bytesRead) !== info.size || after.ctimeNs !== info.ctimeNs || after.mtimeNs !== info.mtimeNs) {
+			throw new Error("lease journal changed during observation");
+		}
+		return decodeRecord(JSON.parse(buffer.toString("utf8", 0, bytesRead)), id);
+	} finally { await file.close(); }
 }
 
 async function ensurePrivateDirectory(path: string): Promise<void> {
@@ -417,6 +811,18 @@ function decodeRecord(value: unknown, id: string): LeaseRecord {
 		((row.manifestDigest === undefined) !== (row.resultDigest === undefined)) ||
 		(row.phase === "imported" && (!isDigest(row.manifestDigest) || !isDigest(row.resultDigest))) ||
 		(row.recoveryReason !== undefined && (typeof row.recoveryReason !== "string" || row.recoveryReason.length > 512))) throw new Error("lease journal receipt or recovery schema mismatch");
+	const native = row.native as NativeIntent | undefined;
+	if (native !== undefined && (!native || !BOOT_ID.test(native.boot) || !isIdentity(native.parent) ||
+		!isCanonicalAbsolutePath(native.launcher) || !isCanonicalAbsolutePath(native.targetRoot) ||
+		!Number.isSafeInteger(native.size) || native.size <= 0 || !isDigest(native.digest) ||
+		(native.completed !== undefined && (native.completed !== true ||
+			!["attached", "fencing", "fenced", "importing", "imported", "complete", "recovery-required"].includes(row.phase))) ||
+		((native.child !== undefined || native.gate !== undefined || native.gateBirth !== undefined) &&
+			(!isIdentity(native.child) || !isIdentity(native.gate) || typeof native.gateBirth !== "string" ||
+				!/^[1-9]\d{0,19}$/.test(native.gateBirth))) ||
+		(!["intent", "not-launched", "recovery-required"].includes(row.phase) && !native.child))) {
+		throw new Error("lease journal native binding is malformed");
+	}
 	const binding = row.candidateBinding as CandidateBinding | undefined;
 	const intent = row.candidateIntent as CandidateIntent | undefined;
 	if (binding !== undefined && (!binding || row.role !== "implementer" || !isDigest(binding.digest) ||
