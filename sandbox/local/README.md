@@ -770,8 +770,10 @@ byte identity and use-time verification.
 
 S4 prepares a host-owned projection through `LeaseLifecycle.prepareCandidate`.
 The lease must be a fresh implementer lease with a trusted S2 revocation
-operation. The host materializer runs under the lease owner lock and closes
-every writable handle before it returns. Preparation checks the initial
+operation. Pass the engine's checkpointed workspace UUID when creating the
+lifecycle so both sides address the same lease ref. Journal creation refuses
+a duplicate UUID. The host materializer runs under the lease owner lock and
+closes every writable handle before it returns. Preparation checks the initial
 inventory against the immutable Git base and binds the projection directory
 identity, Git repository, base and scope trees, controls, scratch declarations
 and candidate ref. Keep the private journal, projection and seal under the same
@@ -789,9 +791,11 @@ no-follow reads. Only declared scratch directories are skipped. A scratch mount
 that would mask a tracked path refuses even if that tracked path is hidden.
 The host checks additions, deletions, bytes and Git modes, then rejects
 protected and out-of-scope changes or new paths matched by Git ignore rules.
-The ignore check uses the fenced projection's ignore files and the repository's
-local exclude rules. The isolated Git index starts at the full base tree so
-hidden inputs survive. The resulting tree must have the complete expected file
+The ignore check evaluates both the immutable base rules and the fenced
+projection's rules, along with the repository's local excludes. The isolated
+Git index starts at the full base tree so hidden inputs survive. S4 requires a
+complete local object store and refuses promisor configuration before Git
+object reads. The resulting tree must have the complete expected file
 set and pass cumulative scope checks against the integration parent.
 
 The seal digest is SHA-256 of a versioned JSON tuple containing the prepared
@@ -808,10 +812,10 @@ no-dereference compare-and-swap. It records the result receipt after the exact
 ref and Git directories have been verified and synced. When reopening, call
 `publishCandidate` with the original bindings. A durable seal skips the guest
 projection entirely. A pre-attempt intent may continue against an absent ref.
-An attempted import requires the same observed tree and reverified retained
-bytes. A missing, conflicting or symbolic ref blocks recovery. Keep the
-original journal and seal for diagnosis. Integration and delivery refs retain
-their existing owners.
+An attempted import with an unknown outcome requires the same observed direct
+ref and reverified retained bytes. An explicit CAS rejection or a missing,
+conflicting or symbolic ref blocks recovery. Keep the original journal and seal
+for diagnosis. Integration and delivery refs retain their existing owners.
 
 ## Implementation dispatch
 
