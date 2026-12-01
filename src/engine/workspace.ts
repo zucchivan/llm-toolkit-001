@@ -334,7 +334,7 @@ export async function resumeTask(
 	identity: PlanIdentity,
 	id: string,
 	leaseId: string,
-	options: { scopeBaseOid?: string; checkpointedTree?: string } = {},
+	options: { scopeBaseOid?: string; checkpointedTree?: string; workspaceBackend?: "host" | "local" } = {},
 ): Promise<TaskWorkspaceLease> {
 	if (!UUID_RE.test(leaseId)) throw new Error("resumeTask requires the checkpointed lowercase lease UUID");
 	const root = await canonicalRoot(parent.root);
@@ -356,7 +356,7 @@ export async function resumeTask(
 	}
 	const pinnedParent = await readRef(root, `${refBase}/parent`);
 	if (pinnedParent !== parentTree) throw new Error(`checkpointed workspace parent pin is ${pinnedParent ?? "absent"}, not ${parentTree}`);
-	const candidate = await readWorkspaceCandidate(root, `${refBase}/candidate`, options.checkpointedTree);
+	const candidate = await readWorkspaceCandidate(root, `${refBase}/candidate`, options.checkpointedTree, options.workspaceBackend);
 	if (!privateInfo && !candidate) throw new Error("checkpointed workspace and frozen candidate are both absent; recovery is required");
 	const defaultControls = createTaskControls({ root, targetPaths: [], prdPath: identity.prdPath });
 	const entries = await readTreeEntries(root, parentTree);
@@ -598,6 +598,7 @@ export async function inspectCheckpointedWorkspace(
 	taskId: string,
 	leaseId: string,
 	checkpointedTree?: string,
+	workspaceBackend?: "host" | "local",
 ): Promise<CheckpointedWorkspaceState> {
 	if (!UUID_RE.test(leaseId)) throw new Error("checkpointed workspace observation requires the recorded lowercase lease UUID");
 	const actual = await canonicalRoot(root);
@@ -615,7 +616,7 @@ export async function inspectCheckpointedWorkspace(
 	if (info && (info.isSymbolicLink() || !info.isDirectory())) {
 		throw new Error("checkpointed workspace path was replaced by a non-directory or symbolic link");
 	}
-	const candidate = await readWorkspaceCandidate(actual, `${refBase}/candidate`, checkpointedTree);
+	const candidate = await readWorkspaceCandidate(actual, `${refBase}/candidate`, checkpointedTree, workspaceBackend);
 	return Object.freeze({
 		lease: info ? "present" as const : "absent" as const,
 		...(candidate ? { candidate } : {}),

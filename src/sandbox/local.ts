@@ -423,14 +423,19 @@ export async function recordLocalCandidateReceipt(plan: CandidatePlan, receipt: 
 }
 
 /** Shared by engine resume and operator resolution before exposing a candidate. */
-export async function readWorkspaceCandidate(root: string, ref: string, checkpointedTree?: string): Promise<string | undefined> {
+export async function readWorkspaceCandidate(
+	root: string, ref: string, checkpointedTree?: string, backend?: "host" | "local",
+): Promise<string | undefined> {
 	const candidate = await readDirectRef(root, ref);
 	const marker = await readDirectRef(root, `${ref}-local`);
 	const host = await readDirectRef(root, `${ref}-host`);
-	if (host && marker) throw new Error("candidate has conflicting host and local publication records");
+	if ((host && (marker || backend === "local")) || (marker && backend === "host")) {
+		throw new Error("candidate has conflicting host and local publication records");
+	}
+	if (backend === "local" && !marker) throw new Error("local candidate is missing a durable receipt; recovery is required");
 	if (!marker) {
 		if (host && host !== candidate) throw new Error("host freeze record conflicts with the direct candidate ref");
-		if (candidate && !host && candidate !== checkpointedTree) {
+		if (candidate && !host && (backend !== undefined || candidate !== checkpointedTree)) {
 			throw new Error("candidate is missing a durable receipt or host checkpoint; recovery is required");
 		}
 		return candidate;

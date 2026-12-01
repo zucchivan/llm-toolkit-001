@@ -566,6 +566,7 @@ function checkpointValue(
 		conversationId?: number;
 		submissionKey?: string;
 		leaseId?: string;
+		workspaceBackend?: Checkpoint["workspaceBackend"];
 		grantedFeedbackIds: string[];
 		outcome?: Checkpoint["outcome"];
 		code?: string;
@@ -582,6 +583,7 @@ function checkpointValue(
 		...(input.conversationId !== undefined ? { conversationId: input.conversationId } : {}),
 		...(input.submissionKey !== undefined ? { submissionKey: input.submissionKey } : {}),
 		...(input.leaseId !== undefined ? { leaseId: input.leaseId } : {}),
+		...(input.workspaceBackend !== undefined ? { workspaceBackend: input.workspaceBackend } : {}),
 		...(input.outcome !== undefined ? { outcome: input.outcome } : {}),
 		...(input.code !== undefined ? { code: input.code } : {}),
 	};
@@ -699,7 +701,7 @@ async function finishFailedCandidate(input: {
 	if (checkpoint?.value.stage !== "rollback" || checkpoint.value.state !== "pending" || checkpoint.value.outcome !== outcome) {
 		await commitState(kit, {
 			checkpoints: [checkpointValue(wave, "rollback", "pending", {
-				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id,
+				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id, workspaceBackend: checkpoint?.value.workspaceBackend,
 				grantedFeedbackIds: feedbackIds, outcome,
 			})],
 		});
@@ -719,7 +721,7 @@ async function finishFailedCandidate(input: {
 	} catch (error) {
 		await commitState(kit, {
 			checkpoints: [checkpointValue(wave, "rollback", "unknown", {
-				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id,
+				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id, workspaceBackend: checkpoint?.value.workspaceBackend,
 				grantedFeedbackIds: feedbackIds, outcome, code: "workspace-disposal-uncertain",
 			})],
 			statusPhase: { phase: "idle", message: `recovery required: workspace disposal for ${task.id} wave ${wave.wave}` },
@@ -768,11 +770,11 @@ async function finishFailedCandidate(input: {
 		},
 		checkpoints: [
 			checkpointValue(wave, "rollback", "complete", {
-				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id,
+				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id, workspaceBackend: checkpoint?.value.workspaceBackend,
 				grantedFeedbackIds: feedbackIds, outcome: "discarded",
 			}),
 			checkpointValue(wave, "terminal", "complete", {
-				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id,
+				parent, startTree, candidate, leaseId: fencedWorkspace.lease.id, workspaceBackend: checkpoint?.value.workspaceBackend,
 				grantedFeedbackIds: feedbackIds, outcome,
 			}),
 		],
@@ -848,7 +850,7 @@ export async function driveTaskWaves(
 		if (!startTree) {
 			if (previousCheckpoint?.stage === "terminal" && previousCheckpoint.outcome === "retry" && previousCheckpoint.candidate) {
 				const leaseId = previousCheckpoint.leaseId;
-				if (!leaseId || (await inspectCheckpointedWorkspace(root, identity, current.id, leaseId, previousCheckpoint.candidate)).candidate !== previousCheckpoint.candidate) {
+				if (!leaseId || (await inspectCheckpointedWorkspace(root, identity, current.id, leaseId, previousCheckpoint.candidate, previousCheckpoint.workspaceBackend)).candidate !== previousCheckpoint.candidate) {
 					throw new RecoveryRequiredError(`retry candidate for ${current.id} does not match its durable pin`);
 				}
 				startTree = previousCheckpoint.candidate;
@@ -863,7 +865,7 @@ export async function driveTaskWaves(
 		try {
 			if (active) {
 				if (!active.leaseId) throw new Error("active checkpoint is missing its owned workspace identity");
-				lease = await resumeTask({ root, oid: startTree }, identity, current.id, active.leaseId, { scopeBaseOid: parent, checkpointedTree: active.candidate });
+				lease = await resumeTask({ root, oid: startTree }, identity, current.id, active.leaseId, { scopeBaseOid: parent, checkpointedTree: active.candidate, workspaceBackend: active.workspaceBackend });
 			} else {
 				lease = await openTask({ root, oid: startTree }, identity, current.id, { scopeBaseOid: parent });
 			}
@@ -888,6 +890,7 @@ export async function driveTaskWaves(
 			startTree,
 			candidate: values.candidate ?? candidate,
 			leaseId: lease.id,
+			workspaceBackend: active ? active.workspaceBackend : "host",
 			conversationId: values.conversationId,
 			submissionKey: values.submissionKey,
 			grantedFeedbackIds: feedbackIds,

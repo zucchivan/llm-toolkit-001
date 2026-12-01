@@ -154,6 +154,8 @@ export type Checkpoint = WaveKey & {
 	conversationId?: number;
 	submissionKey?: string;
 	leaseId?: string;
+	/** Absent for checkpoints written before backend identity was recorded. */
+	workspaceBackend?: "host" | "local";
 	grantedFeedbackIds: string[];
 	code?: string;
 };

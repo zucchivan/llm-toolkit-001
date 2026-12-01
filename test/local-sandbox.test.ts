@@ -508,14 +508,14 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 		const journal = join(state, `${lease.record.id}.json`);
 		const seal = join(state, `${lease.record.id}.seal`);
 		const ref = `refs/kit/${leaseId}/tasks/test-s4/leases/${lease.record.id}/candidate`;
-		const resume = () => {
+		const resume = (workspaceBackend?: "host" | "local", checkpointedTree?: string) => {
 			const identity = {
 				planRevision: input.planRevision, definitionSha256: "a".repeat(64), prdSha256: "b".repeat(64),
 				baseCommit: null, baseBranch: null, prdPath: "PRD.md",
 			};
 			return {
-				resumeTask: () => resumeTask({ root: repo, oid: baseTree }, identity, input.taskId, workspaceId),
-				inspect: () => inspectCheckpointedWorkspace(repo, identity, input.taskId, workspaceId),
+				resumeTask: () => resumeTask({ root: repo, oid: baseTree }, identity, input.taskId, workspaceId, { workspaceBackend, checkpointedTree }),
+				inspect: () => inspectCheckpointedWorkspace(repo, identity, input.taskId, workspaceId, checkpointedTree, workspaceBackend),
 			};
 		};
 		const reopen = () => LeaseLifecycle.reopen(state, lease.record.id, cgroups);
@@ -863,6 +863,10 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			f.git("update-ref", "-d", `${f.ref}-local`);
 			await expect(f.resume().resumeTask()).rejects.toThrow(/missing a durable receipt/);
 			await expect(f.resume().inspect()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume("local", f.input.baseTree).resumeTask()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume("local", f.input.baseTree).inspect()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume("host", f.input.baseTree).inspect()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume(undefined, f.input.baseTree).inspect()).resolves.toMatchObject({ candidate: f.input.baseTree });
 		});
 	});
 
