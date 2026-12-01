@@ -39,12 +39,18 @@ export async function scanProjectionManifest(root: string, leaseId: string, limi
 	const maxFileBytes = boundedLimit(limits.maxFileBytes, MANIFEST_MAX_FILE_BYTES);
 	let remainingBytes = boundedLimit(limits.maxTotalBytes, MANIFEST_MAX_TOTAL_BYTES);
 	const files: SealedFile[] = [];
+	const pendingDirectories = [""];
+	let nextDirectory: SafeDirectory | undefined;
 
-	async function scan(directory: SafeDirectory): Promise<void> {
+	while (nextDirectory || pendingDirectories.length > 0) {
+		const directory: SafeDirectory = nextDirectory ??
+			requireProjectionRead(await openSafeDirectory({ root, path: pendingDirectories.pop()! }));
+		nextDirectory = undefined;
 		try {
 			const entries = requireProjectionRead(await directory.list({ maxEntries: remainingEntries }));
 			remainingEntries -= entries.length;
 			const names = new Set<string>();
+			let firstChild: string | undefined;
 			for (const { name, kind } of entries) {
 				const path = directory.path ? `${directory.path}/${name}` : name;
 				assertManifestPath(path);
@@ -52,7 +58,8 @@ export async function scanProjectionManifest(root: string, leaseId: string, limi
 				if (names.has(lower)) throw new Error("sealed manifest contains case-colliding paths");
 				names.add(lower);
 				if (kind === "directory") {
-					await scan(requireProjectionRead(await directory.openDirectory(name)));
+					if (firstChild === undefined) firstChild = name;
+					else pendingDirectories.push(path);
 					continue;
 				}
 				if (kind !== "file") throw new Error(`projection entry is not a regular file or directory: ${path}`);
@@ -71,12 +78,16 @@ export async function scanProjectionManifest(root: string, leaseId: string, limi
 					await file.close();
 				}
 			}
+			// Descend directly without retaining ancestors. Siblings can be
+			// reopened component by component because writers are excluded.
+			if (firstChild !== undefined) {
+				nextDirectory = requireProjectionRead(await directory.openDirectory(firstChild));
+			}
 		} finally {
 			await directory.close();
 		}
 	}
 
-	await scan(requireProjectionRead(await openSafeDirectory({ root })));
 	files.sort((a, b) => comparePath(a.path, b.path));
 	return Object.freeze({ version: 1, leaseId, files: Object.freeze(files), digest: sealedManifestDigest(leaseId, files) });
 }

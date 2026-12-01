@@ -11,6 +11,7 @@ import { LeaseLifecycle, type CgroupOps } from "../src/sandbox/lease-lifecycle.t
 import { prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
 import { createTaskControls } from "../src/engine/controls.ts";
 import { createGuestStdioStream, parseGuestHelperArgs } from "../src/sandbox/guest-helper-main.ts";
+import * as safeRead from "../src/util/safe-read.ts";
 import { PassThrough } from "node:stream";
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import { buildSync } from "esbuild";
@@ -102,6 +103,44 @@ describe.skipIf(process.platform !== "linux")("host projection scan", () => {
 			expect(validateSealedManifest(first, leaseId).files).toEqual(expected);
 			expect(first.files.map((file) => file.path)).toEqual(expected.map((file) => file.path));
 			expect(await scanProjectionManifest(root, leaseId)).toEqual(first);
+		});
+	});
+
+	it("scans nested directories while keeping at most two directory handles open", async () => {
+		await withProjection(async (root) => {
+			const deepPath = Array.from({ length: 32 }, () => "a").join("/");
+			await mkdir(join(root, deepPath), { recursive: true });
+			await mkdir(join(root, "sibling"));
+			await writeFile(join(root, deepPath, "leaf"), "");
+			await writeFile(join(root, "sibling", "leaf"), "");
+
+			let openCount = 0;
+			let peakOpenCount = 0;
+			function countHandles(result: safeRead.SafeReadResult<safeRead.SafeDirectory>) {
+				if (result.kind !== "ok") return result;
+				const directory = result.value;
+				openCount++;
+				peakOpenCount = Math.max(peakOpenCount, openCount);
+				const openChild = directory.openDirectory.bind(directory);
+				const close = directory.close.bind(directory);
+				directory.openDirectory = async (name) => countHandles(await openChild(name));
+				directory.close = async () => {
+					await close();
+					openCount--;
+				};
+				return result;
+			}
+			const openDirectory = safeRead.openSafeDirectory;
+			const observer = vi.spyOn(safeRead, "openSafeDirectory")
+				.mockImplementation(async (request) => countHandles(await openDirectory(request)));
+			try {
+				const result = await scanProjectionManifest(root, leaseId);
+				expect(result.files.map((file) => file.path)).toEqual([`${deepPath}/leaf`, "sibling/leaf"]);
+				expect(peakOpenCount).toBeLessThanOrEqual(2);
+				expect(openCount).toBe(0);
+			} finally {
+				observer.mockRestore();
+			}
 		});
 	});
 
