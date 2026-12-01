@@ -768,26 +768,50 @@ byte identity and use-time verification.
 
 ## Result publication contract
 
-After exact-cgroup fencing, exclude reattachment and all other projection writers
-for the entire scan. The host's `scanProjectionManifest` reads the full projection
-using bounded descriptor-relative no-follow reads and refuses observable changes
-on the pinned file descriptor between open and completion of the read. It returns
-the inventory in memory. Derive all additions/deletions/content/mode changes
-before filtering. Protected/scope/ignored-output/scratch-masking violations refuse
-with no visible result change. Hidden base inputs are excluded from the base
-projection used to compute deletions.
+S4 prepares a host-owned projection through `LeaseLifecycle.prepareCandidate`.
+The lease must be a fresh implementer lease with a trusted S2 revocation
+operation. The host materializer runs under the lease owner lock and closes
+every writable handle before it returns. Preparation checks the initial
+inventory against the immutable Git base and binds the projection directory
+identity, Git repository, base and scope trees, controls, scratch declarations
+and candidate ref. Keep the private journal, projection and seal under the same
+host-owned state root outside the checkout and Git common directory.
 
-Retain validated host-only sealed bytes bound to lease/base/controls/projection
-before import intent. Record the exact destination, expected ref state, seal digest
-and tree OID before effects. Construct the tree privately and create-only CAS:
+The Linux lease owner lock uses a kernel-released abstract Unix socket.
+Launch and recovery coordinators use the same host network namespace, and all
+host writers use the lease owner boundary. S5 supplies the pinned launcher
+gate and cgroup descriptors to the S2 revoke-and-fence operation. Its native
+gate permanently closes launch before killing the cgroup. S4 requires a
+fresh revocation and empty-cgroup observation before any unsealed rescan.
+
+`publishCandidate` scans the complete projection using bounded descriptor-relative,
+no-follow reads. Only declared scratch directories are skipped. A scratch mount
+that would mask a tracked path refuses even if that tracked path is hidden.
+The host checks additions, deletions, bytes and Git modes, then rejects
+protected and out-of-scope changes or new paths matched by Git ignore rules.
+The ignore check uses the fenced projection's ignore files and the repository's
+local exclude rules. The isolated Git index starts at the full base tree so
+hidden inputs survive. The resulting tree must have the complete expected file
+set and pass cumulative scope checks against the integration parent.
+
+The seal digest is SHA-256 of a versioned JSON tuple containing the prepared
+lease binding digest, projection device/inode identity, and canonical manifest
+digest. The manifest covers sorted path, Git mode, byte length and SHA-256
+records for the complete projected file set. S4 syncs those retained file bytes
+and directories, atomically installs the seal directory, then journals the
+seal digest, exact tree OID, and expected absent state for this private ref.
 
 `refs/kit/<planRevision>/tasks/<taskId>/leases/<leaseId>/candidate`
 
-Only identical retained bytes/bindings and the same observed OID can reconcile a
-lost result receipt. Conflict or ambiguous/missing post-attempt refs block recovery;
-no changed destination, guest rerun or blind recreation. Git ref publication and
-the journal receipt are separate ordered durable effects, not a cross-store
-transaction. Accepted integration/delivery refs retain their existing owners.
+The journal records the attempt before Git performs the create-only,
+no-dereference compare-and-swap. It records the result receipt after the exact
+ref and Git directories have been verified and synced. When reopening, call
+`publishCandidate` with the original bindings. A durable seal skips the guest
+projection entirely. A pre-attempt intent may continue against an absent ref.
+An attempted import requires the same observed tree and reverified retained
+bytes. A missing, conflicting or symbolic ref blocks recovery. Keep the
+original journal and seal for diagnosis. Integration and delivery refs retain
+their existing owners.
 
 ## Implementation dispatch
 
@@ -799,7 +823,7 @@ Authoritative strict paths/acceptance are in
 | S1 | Optional localLauncher parser/types/resolver selection and refusal/digest tests | **Implemented** with Node tooling; no Rust/asset prerequisite |
 | S2 | Rust crate/build inputs/fixed argv-FD-status ABI and real placement/FD/owner-loss proofs | Locked build and six real native canaries passed on the development host. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s2-merge-review-verification-2026-11-27). |
 | S3 | Bundle format/provenance/approval/install separation and offline fixture | Offline tools and fixture builder exercised with synthetic assets. D1 first-phase inventories matched for the earlier composer. Real fixture pins and qualification, final release evidence, live installation and enrollment remain pending. |
-| S4 | Full scan/writer exclusion/durable seal/private candidate-ref recovery | Standalone host scanner and inventory/delta validation implemented. Writer exclusion, durable sealing and candidate-ref recovery remain pending. |
+| S4 | Full scan/writer exclusion/durable seal/private candidate-ref recovery | Host staging and Git publication exercised with real repositories and a synthetic cgroup boundary. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s4-sealed-candidate-import). |
 | S5 | local.ts public lease wiring, in-namespace checks and real conformance | Not implemented; not certified |
 
 Existing helper ABI, lifecycle and manifest fixtures do not prove host containment.
