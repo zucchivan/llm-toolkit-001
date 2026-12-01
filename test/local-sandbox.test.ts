@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LeaseLifecycle, type CgroupOps } from "../src/sandbox/lease-lifecycle.ts";
-import { prepareLocalBundle, prepareLocalBundleArchive, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
+import { prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
 import { createTaskControls } from "../src/engine/controls.ts";
 import { createGuestStdioStream, parseGuestHelperArgs } from "../src/sandbox/guest-helper-main.ts";
 import { PassThrough } from "node:stream";
@@ -73,6 +73,66 @@ describe("sealed lease manifest", () => {
 		expect(() => validateSealedManifest(mode, leaseId)).toThrow(/mode/);
 		const over = manifest("x", new Uint8Array(2));
 		expect(() => validateSealedManifest(over, leaseId, { maxTotalBytes: 1 })).toThrow(/limit/);
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("host projection scan", () => {
+	async function withProjection(run: (root: string) => Promise<void>) {
+		const root = await mkdtemp(join(tmpdir(), "kit-projection-"));
+		try {
+			await run(root);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	}
+
+	it("returns the complete sorted inventory with bytes, digests and Git modes", async () => {
+		await withProjection(async (root) => {
+			await mkdir(join(root, "dir"));
+			await writeFile(join(root, "dir/run"), Buffer.from([0, 255]));
+			await chmod(join(root, "dir/run"), 0o700);
+			await writeFile(join(root, "dir.txt"), "plain");
+			await writeFile(join(root, ".hidden"), "");
+			const expected = [
+				manifest(".hidden", new Uint8Array()).files[0]!,
+				manifest("dir.txt", new TextEncoder().encode("plain")).files[0]!,
+				{ ...manifest("dir/run", Uint8Array.of(0, 255)).files[0]!, mode: 0o100755 as const },
+			];
+			const first = await scanProjectionManifest(root, leaseId);
+			expect(validateSealedManifest(first, leaseId).files).toEqual(expected);
+			expect(first.files.map((file) => file.path)).toEqual(expected.map((file) => file.path));
+			expect(await scanProjectionManifest(root, leaseId)).toEqual(first);
+		});
+	});
+
+	it.each(["symlink", "hard link", "FIFO", "unsafe name", "reserved name", "case collision"])("refuses a %s", async (kind) => {
+		await withProjection(async (root) => {
+			await writeFile(join(root, "file"), "data");
+			const path = join(root, "entry");
+			switch (kind) {
+				case "symlink": await symlink("missing", path); break;
+				case "hard link": await link(join(root, "file"), path); break;
+				case "FIFO": expect(spawnSync("mkfifo", [path]).status).toBe(0); break;
+				case "unsafe name": await writeFile(join(root, "bad name"), ""); break;
+				case "reserved name": await mkdir(join(root, ".GIT")); break;
+				case "case collision": await mkdir(join(root, "FILE")); break;
+			}
+			await expect(scanProjectionManifest(root, leaseId)).rejects.toThrow();
+		});
+	});
+
+	it("accepts exact caps and counts empty directories toward the entry limit", async () => {
+		await withProjection(async (root) => {
+			await mkdir(join(root, "empty"));
+			await mkdir(join(root, "nested"));
+			await writeFile(join(root, "nested/a"), "ab");
+			await writeFile(join(root, "b"), "c");
+			const limits = { maxEntries: 4, maxFileBytes: 2, maxTotalBytes: 3 };
+			expect((await scanProjectionManifest(root, leaseId, limits)).files).toHaveLength(2);
+			await expect(scanProjectionManifest(root, leaseId, { ...limits, maxEntries: 3 })).rejects.toThrow(/entries/);
+			await expect(scanProjectionManifest(root, leaseId, { ...limits, maxFileBytes: 1 })).rejects.toThrow(/file size limit/);
+			await expect(scanProjectionManifest(root, leaseId, { ...limits, maxTotalBytes: 2 })).rejects.toThrow(/total size limit/);
+		});
 	});
 });
 
