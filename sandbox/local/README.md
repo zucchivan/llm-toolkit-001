@@ -791,9 +791,10 @@ no-follow reads. Only declared scratch directories are skipped. A scratch mount
 that would mask a tracked path refuses even if that tracked path is hidden.
 The host checks additions, deletions, bytes and Git modes, then rejects
 protected and out-of-scope changes or new paths matched by Git ignore rules.
-The ignore check evaluates both the immutable base rules and the fenced
-projection's rules, along with the repository's local excludes. The isolated
-Git index starts at the full base tree so hidden inputs survive. S4 requires a
+The ignore check evaluates the immutable base, the fenced projection and the
+final combination of preserved base rules and edited rules, along with the
+repository's local excludes. The isolated Git index starts at the full base
+tree so hidden inputs survive. S4 requires a
 complete local object store and refuses promisor configuration before Git
 object reads. The resulting tree must have the complete expected file
 set and pass cumulative scope checks against the integration parent.
