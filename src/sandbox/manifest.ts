@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isArrayBuffer, isUint8Array } from "node:util/types";
 import { assertAdmissiblePath, validateProjectPath, type TaskControls } from "../engine/controls.ts";
+import { openSafeDirectory, type SafeDirectory, type SafeReadResult } from "../util/safe-read.ts";
 import { GUEST_PROTOCOL_VERSION } from "./protocol.ts";
 
 export const MANIFEST_MAX_ENTRIES = 100_000;
@@ -31,6 +32,69 @@ export interface ManifestLimits {
 	maxTotalBytes?: number;
 }
 
+/** Snapshot the entire private projection. The caller must exclude all writers before scanning. */
+export async function scanProjectionManifest(root: string, leaseId: string, limits: ManifestLimits = {}): Promise<SealedManifest> {
+	if (!UUID_V4.test(leaseId)) throw new Error("sealed manifest identity mismatch");
+	let remainingEntries = boundedLimit(limits.maxEntries, MANIFEST_MAX_ENTRIES);
+	const maxFileBytes = boundedLimit(limits.maxFileBytes, MANIFEST_MAX_FILE_BYTES);
+	let remainingBytes = boundedLimit(limits.maxTotalBytes, MANIFEST_MAX_TOTAL_BYTES);
+	const files: SealedFile[] = [];
+
+	async function scan(directory: SafeDirectory): Promise<void> {
+		try {
+			const entries = requireProjectionRead(await directory.list({ maxEntries: remainingEntries }));
+			remainingEntries -= entries.length;
+			const names = new Set<string>();
+			for (const { name, kind } of entries) {
+				const path = directory.path ? `${directory.path}/${name}` : name;
+				assertManifestPath(path);
+				const lower = name.toLowerCase();
+				if (names.has(lower)) throw new Error("sealed manifest contains case-colliding paths");
+				names.add(lower);
+				if (kind === "directory") {
+					await scan(requireProjectionRead(await directory.openDirectory(name)));
+					continue;
+				}
+				if (kind !== "file") throw new Error(`projection entry is not a regular file or directory: ${path}`);
+				const file = requireProjectionRead(await directory.openFile(name));
+				try {
+					if (file.size > maxFileBytes) throw new Error("sealed manifest file size limit exceeded");
+					if (file.size > remainingBytes) throw new Error("sealed manifest total size limit exceeded");
+					const bytes = requireProjectionRead(await file.readBytes({ maxBytes: Math.min(maxFileBytes, remainingBytes) }));
+					if (bytes.byteLength !== file.size) throw new Error(`projection file changed during scan: ${path}`);
+					remainingBytes -= bytes.byteLength;
+					// Git records the owner execute bit as a canonical regular-file mode.
+					const mode = file.mode & 0o100 ? 0o100755 : 0o100644;
+					const sha256 = createHash("sha256").update(bytes).digest("hex");
+					files.push(Object.freeze({ path, mode, bytes, sha256 }));
+				} finally {
+					await file.close();
+				}
+			}
+		} finally {
+			await directory.close();
+		}
+	}
+
+	await scan(requireProjectionRead(await openSafeDirectory({ root })));
+	files.sort((a, b) => comparePath(a.path, b.path));
+	return Object.freeze({ version: 1, leaseId, files: Object.freeze(files), digest: sealedManifestDigest(leaseId, files) });
+}
+
+function requireProjectionRead<T>(result: SafeReadResult<T>): T {
+	if (result.kind === "ok") return result.value;
+	throw new Error(result.kind === "refused" ? result.message : `projection path is missing: ${result.path}`);
+}
+
+function assertManifestPath(path: string): string[] {
+	if (!SAFE_PATH.test(path) || path.endsWith("/")) throw new Error("sealed manifest contains an unsafe path");
+	validateProjectPath(path);
+	const parts = path.split("/");
+	if (parts.some((part) => part.length > 255)) throw new Error("sealed manifest path component exceeds its size limit");
+	if (parts.some((part) => part.toLowerCase() === ".git" || part.toLowerCase() === ".orch")) throw new Error("sealed manifest contains a reserved path");
+	return parts;
+}
+
 /** Validate complete bounded file records before the caller makes any destination change. */
 export function validateSealedManifest(value: unknown, expectedLeaseId: string, limits: ManifestLimits = {}): SealedManifest {
 	if (!UUID_V4.test(expectedLeaseId) || !isRecord(value) || value.version !== 1 || value.leaseId !== expectedLeaseId || !Array.isArray(value.files)) {
@@ -45,13 +109,8 @@ export function validateSealedManifest(value: unknown, expectedLeaseId: string, 
 	let total = 0;
 	const files: SealedFile[] = [];
 	for (const raw of value.files) {
-		if (!isRecord(raw) || typeof raw.path !== "string" || !SAFE_PATH.test(raw.path) || raw.path.startsWith("/") || raw.path.includes("\\")) {
-			throw new Error("sealed manifest contains an unsafe path");
-		}
-		validateProjectPath(raw.path);
-		const parts = raw.path.split("/");
-		if (parts.some((part) => part.length > 255)) throw new Error("sealed manifest path component exceeds its size limit");
-		if (parts.some((part) => part.toLowerCase() === ".git" || part.toLowerCase() === ".orch")) throw new Error("sealed manifest contains a reserved path");
+		if (!isRecord(raw) || typeof raw.path !== "string") throw new Error("sealed manifest contains an unsafe path");
+		const parts = assertManifestPath(raw.path);
 		for (let i = 1; i <= parts.length; i++) {
 			const path = parts.slice(0, i).join("/");
 			const kind = i === parts.length ? "file" : "directory";

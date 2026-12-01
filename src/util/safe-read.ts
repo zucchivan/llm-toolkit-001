@@ -221,6 +221,8 @@ export interface SafeFile {
 	readonly size: number;
 	/** fstat mtime at open time (display/fingerprint metadata, not content). */
 	readonly mtimeMs: number;
+	/** fstat mode of the same inode used for reads. */
+	readonly mode: number;
 	readBytes(options?: SafeReadOptions): Promise<SafeReadResult<Buffer>>;
 	readText(options?: SafeReadOptions): Promise<SafeReadResult<string>>;
 	/**
@@ -494,14 +496,16 @@ class PinnedFile implements SafeFile {
 	readonly path: string;
 	readonly size: number;
 	readonly mtimeMs: number;
+	readonly mode: number;
 	#handle: FileHandle;
 	#closed = false;
 
-	constructor(handle: FileHandle, path: string, size: number, mtimeMs: number) {
+	constructor(handle: FileHandle, path: string, info: Stats) {
 		this.#handle = handle;
 		this.path = path;
-		this.size = size;
-		this.mtimeMs = mtimeMs;
+		this.size = info.size;
+		this.mtimeMs = info.mtimeMs;
+		this.mode = info.mode;
 	}
 
 	async close(): Promise<void> {
@@ -702,7 +706,7 @@ class PinnedDirectory implements SafeDirectory {
 					`${display} has ${info.nlink} hard links; host reads refuse hard-linked files`,
 				);
 			}
-			return { kind: "ok", value: new PinnedFile(handle, display, info.size, info.mtimeMs) };
+			return { kind: "ok", value: new PinnedFile(handle, display, info) };
 		} catch (error) {
 			if (handle) await handle.close().catch(() => undefined);
 			return mapChildFailure<SafeFile>(error, candidate, display, "file");
