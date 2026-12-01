@@ -593,6 +593,31 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 		});
 	});
 
+	it("checks final ignore precedence across a retained hidden rule and a changed nested rule", async () => {
+		await fixture(async (f) => {
+			await writeFile(join(f.repo, ".gitignore"), "*.artifact\n");
+			await writeFile(join(f.repo, "src", "nested", ".gitignore"), "!report.artifact\n");
+			f.git("add", "--", ".gitignore", "src/nested/.gitignore");
+			const baseTree = f.git("write-tree");
+			const input = {
+				...f.input, baseTree, scopeBaseTree: baseTree,
+				controls: { ...f.input.controls, deniedPaths: ["hidden", ".gitignore"] },
+			};
+			const lease = await LeaseLifecycle.create(f.state, "implementer", "/delegated", f.cgroups);
+			const projection = await lease.prepareCandidate(input, async (path) => {
+				await cp(join(f.repo, "src"), join(path, "src"), { recursive: true });
+			});
+			await writeFile(join(projection, "src", "nested", ".gitignore"), "*.cache\n");
+			await writeFile(join(projection, "src", "nested", "report.artifact"), "new output");
+			await lease.createCgroup();
+			await lease.beginLaunch();
+			await lease.fence();
+			await expect(lease.publishCandidate(input)).rejects.toThrow(/new ignored output/);
+			expect(f.git("for-each-ref", "refs/kit/")).toBe("");
+			expect(lease.record.candidateIntent).toBeUndefined();
+		});
+	});
+
 	const gitRefFormat = spawnSync("git", ["rev-parse", "--show-ref-format"], { encoding: "utf8" }).stdout?.trim();
 	it.skipIf(gitRefFormat !== "files" && gitRefFormat !== "reftable")("publishes and recovers a reftable ref", async () => {
 		await fixture(async (f) => {

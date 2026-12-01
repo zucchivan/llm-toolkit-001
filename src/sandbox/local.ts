@@ -173,25 +173,44 @@ async function refuseIgnoredOutputs(plan: CandidatePlan, added: readonly string[
 	throw new Error("could not check candidate ignore rules");
 }
 
-async function validateCandidateIgnores(plan: CandidatePlan, { added, entries }: ReturnType<typeof candidateChanges>): Promise<void> {
+async function validateCandidateIgnores(plan: CandidatePlan, { added, entries, changes }: ReturnType<typeof candidateChanges>): Promise<void> {
 	if (added.length === 0) return;
 	await refuseIgnoredOutputs(plan, added, plan.projection);
-	// A nested ignore rule can itself be edited. Evaluate the original rules
-	// too, using only the immutable base files relevant to these additions.
 	const relevant = new Set([".gitignore"]);
 	for (const path of added) {
 		for (const parent of pathPrefixes(path).slice(1)) relevant.add(`${parent}/.gitignore`);
 	}
-	const rules = entries.filter(({ path, mode }) => relevant.has(path) && (mode === "100644" || mode === "100755"));
-	if (rules.length === 0) return;
+	const baseRules = new Map<string, { oid: string; bytes?: Buffer }>();
+	for (const { path, mode, oid } of entries) {
+		if (relevant.has(path) && (mode === "100644" || mode === "100755")) baseRules.set(path, { oid });
+	}
+	await checkRetainedIgnoreRules(plan, added, baseRules);
+
+	// The published tree retains hidden base rules alongside changed nested rules.
+	const editedRules = changes.filter(({ path }) => relevant.has(path));
+	if (editedRules.length === 0) return;
+	const mergedRules = new Map(baseRules);
+	for (const { path, mode, oid, bytes } of editedRules) {
+		if (mode === "0") mergedRules.delete(path);
+		else mergedRules.set(path, { oid, bytes });
+	}
+	await checkRetainedIgnoreRules(plan, added, mergedRules);
+}
+
+async function checkRetainedIgnoreRules(
+	plan: CandidatePlan,
+	added: readonly string[],
+	rules: ReadonlyMap<string, { oid: string; bytes?: Buffer }>,
+): Promise<void> {
+	if (rules.size === 0) return;
 	const directory = await mkdtemp(join(plan.state, "candidate-ignore-"));
 	try {
 		let remaining = MANIFEST_MAX_TOTAL_BYTES;
-		for (const { path, oid } of rules) {
+		for (const [path, { oid, bytes: retained }] of rules) {
 			assertManifestPath(path);
-			const bytes = await readBlob(plan.root, oid);
+			const bytes = retained ?? await readBlob(plan.root, oid);
 			remaining -= bytes.length;
-			if (remaining < 0) throw new Error("candidate base ignore rules exceed the content limit");
+			if (remaining < 0) throw new Error("candidate Git ignore rules exceed the content limit");
 			const destination = join(directory, path);
 			await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
 			await writeFile(destination, bytes, { flag: "wx", mode: 0o600 });
