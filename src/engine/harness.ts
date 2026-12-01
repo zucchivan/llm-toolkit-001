@@ -62,7 +62,7 @@ export type { Context };
 // ---------------------------------------------------------------------------
 
 /** Pinned pi-durable version this kit was written against. */
-export const PD_VERSION = "1.6.1";
+export const PD_VERSION = "1.7.0";
 
 /**
  * Read-only observation of a project that has never run: `.orch/durable.sqlite`

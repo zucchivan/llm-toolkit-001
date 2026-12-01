@@ -5,7 +5,7 @@
 [engine]
 # The exact pi-durable release this kit was written against. Mismatched
 # installed versions fail fast at boot with a pointer to docs/api-map.md.
-piDurable = "1.6.1"
+piDurable = "1.7.0"
 # Max tool rounds for one run (turn cap per conversation).
 maxTurns = 50
 # Wave retries per task: gates/verifier rejections before quarantine (0 allows 1 wave only).

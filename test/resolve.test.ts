@@ -79,7 +79,7 @@ async function newProject(retryLimit: number): Promise<string> {
 	const project = await prepareDemoProject();
 	await writeConfig(project.root, `# resolve fixtures
 [engine]
-piDurable = "1.6.1"
+piDurable = "1.7.0"
 maxTurns = 12
 retryLimit = ${retryLimit}
 

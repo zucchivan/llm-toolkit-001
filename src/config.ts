@@ -91,7 +91,7 @@ export interface KitConfig {
 
 export const DEFAULT_CONFIG: KitConfig = {
 	root: "",
-	engine: { piDurable: "1.6.1", maxTurns: 50, retryLimit: 3 },
+	engine: { piDurable: "1.7.0", maxTurns: 50, retryLimit: 3 },
 	roles: {
 		planner: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
 		implementer: { provider: "anthropic", modelId: "claude-sonnet-4-5" },

@@ -1,7 +1,7 @@
 # api-map
 
-Exact exports of `@earendil-works/pi-durable@1.6.1` /
-`@earendil-works/pi-ai@1.6.1` this kit uses, per engine module. Pinned versions:
+Exact exports of `@earendil-works/pi-durable@1.7.0` /
+`@earendil-works/pi-ai@1.7.0` this kit uses, per engine module. Pinned versions:
 declared in the root package manifest and resolved by the root lockfile.
 
 **The seam is closed (M0-P02).** Every pi-durable/pi-ai reference in src, test,
@@ -15,16 +15,16 @@ also fails when an export named in the kit.ts section below does not actually
 resolve from kit.ts. (`@earendil-works/chord` context primitives are not part
 of the pinned surface; context types may be imported where needed.)
 
-## Upgrade a project from pi-durable 1.5.0
+## Upgrade a project to pi-durable 1.7.0
 
 Finish or resolve active work with the old kit before upgrading. With the CLI
 and UI stopped, take a snapshot of the project, including `.orch/` and Git
 metadata and refs. Keep that snapshot with the old installation for rollback.
 
-Update the project's `[engine].piDurable` to `"1.6.1"` before opening it with
+Update the project's `[engine].piDurable` to `"1.7.0"` before opening it with
 the new kit. This changes a reviewed plan input. Review and approve a fresh plan
 before executing work with the new SDK. Use the pre-upgrade snapshot for rollback:
-the 1.5.0 harness can refuse task records written by the 1.6.1 harness.
+older harnesses can refuse task records written by a newer harness.
 
 ## src/engine/kit.ts — the import seam
 
