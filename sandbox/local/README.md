@@ -70,6 +70,9 @@ Install versions side-by-side; selection is explicit, old referenced bundles sta
 available for recovery, and interrupted/failed setup never admits a partial bundle.
 There is no automatic upgrade/overwrite/GC or project-config installation path.
 
+For a guest Node upgrade or a rollout to another Linux host, follow the
+[local toolchain release and upgrade runbook](upgrade-runbook.md).
+
 Before setup approval, present:
 
 - exact compiler/target/dependency and bundle versions;
