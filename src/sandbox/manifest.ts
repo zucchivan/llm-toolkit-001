@@ -145,8 +145,11 @@ export function validateSealedManifest(value: unknown, expectedLeaseId: string, 
 }
 
 export function sealedManifestDigest(leaseId: string, files: readonly SealedFile[]): string {
-	const canonical = [...files].sort((a, b) => comparePath(a.path, b.path)).map((file) => `${file.mode}\0${file.path}\0${file.bytes.byteLength}\0${file.sha256}\n`).join("");
-	return createHash("sha256").update(`${leaseId}\0${canonical}`).digest("hex");
+	const hash = createHash("sha256").update(`${leaseId}\0`);
+	for (const file of [...files].sort((a, b) => comparePath(a.path, b.path))) {
+		hash.update(`${file.mode}\0${file.path}\0${file.bytes.byteLength}\0${file.sha256}\n`);
+	}
+	return hash.digest("hex");
 }
 export interface ManifestChange {
 	readonly path: string;
