@@ -67,8 +67,10 @@ export async function scanProjectionManifest(root: string, leaseId: string, limi
 				try {
 					if (file.size > maxFileBytes) throw new Error("sealed manifest file size limit exceeded");
 					if (file.size > remainingBytes) throw new Error("sealed manifest total size limit exceeded");
-					const bytes = requireProjectionRead(await file.readBytes({ maxBytes: Math.min(maxFileBytes, remainingBytes) }));
-					if (bytes.byteLength !== file.size) throw new Error(`projection file changed during scan: ${path}`);
+					const bytes = requireProjectionRead(await file.readBytes({
+						maxBytes: Math.min(maxFileBytes, remainingBytes),
+						requireUnchanged: true,
+					}));
 					remainingBytes -= bytes.byteLength;
 					// Git records the owner execute bit as a canonical regular-file mode.
 					const mode = file.mode & 0o100 ? 0o100755 : 0o100644;

@@ -18,7 +18,7 @@
  * 100k entries per walk. A refusal never returns partial content.
  */
 import { constants } from "node:fs";
-import type { Dirent, Stats } from "node:fs";
+import type { BigIntStats, Dirent, Stats } from "node:fs";
 import { lstat, open, opendir, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { TextDecoder } from "node:util";
@@ -192,6 +192,8 @@ export interface SafeReadOptions {
 	maxBytes?: number;
 	/** Shared 512 MiB admission budget. */
 	budget?: SafeReadBudget;
+	/** Refuse changes observed between opening the pinned file and the end of the read. */
+	requireUnchanged?: boolean;
 }
 
 export interface SafeListEntriesOptions {
@@ -398,7 +400,7 @@ async function resolvePrimitive(
 	return { ok: true, base };
 }
 
-function describeStats(info: Stats): string {
+function describeStats(info: Stats | BigIntStats): string {
 	if (info.isSymbolicLink()) return "symbolic link";
 	if (info.isDirectory()) return "directory";
 	if (info.isFile()) return "regular file";
@@ -498,14 +500,16 @@ class PinnedFile implements SafeFile {
 	readonly mtimeMs: number;
 	readonly mode: number;
 	#handle: FileHandle;
+	#opened: BigIntStats;
 	#closed = false;
 
-	constructor(handle: FileHandle, path: string, info: Stats) {
+	constructor(handle: FileHandle, path: string, info: BigIntStats) {
 		this.#handle = handle;
+		this.#opened = info;
 		this.path = path;
-		this.size = info.size;
-		this.mtimeMs = info.mtimeMs;
-		this.mode = info.mode;
+		this.size = Number(info.size);
+		this.mtimeMs = Number(info.mtimeMs) + Number(info.mtimeNs % 1_000_000n) / 1_000_000;
+		this.mode = Number(info.mode);
 	}
 
 	async close(): Promise<void> {
@@ -559,6 +563,20 @@ class PinnedFile implements SafeFile {
 				);
 			}
 			chunks.push(buffer.subarray(0, bytesRead));
+		}
+		if (options.requireUnchanged) {
+			if (total !== this.size) return refuse("changed", this.path, `file changed during read: ${this.path}`);
+			let current: BigIntStats;
+			try {
+				current = await this.#handle.stat({ bigint: true });
+			} catch (error) {
+				return refuse("unreadable", this.path, `could not recheck file after reading: ${(error as Error).message}`);
+			}
+			const opened = this.#opened;
+			if (current.size !== opened.size || current.mode !== opened.mode || current.nlink !== opened.nlink ||
+				current.mtimeNs !== opened.mtimeNs || current.ctimeNs !== opened.ctimeNs) {
+				return refuse("changed", this.path, `file changed during read: ${this.path}`);
+			}
 		}
 		if (budget && !budget.admit(total)) {
 			return refuse("content-capped", this.path, "shared content budget refused the completed read", total);
@@ -674,17 +692,17 @@ class PinnedDirectory implements SafeDirectory {
 		let handle: FileHandle | undefined;
 		try {
 			handle = await open(candidate, FILE_FLAGS);
-			const info = await handle.stat();
+			const info = await handle.stat({ bigint: true });
 			if (!info.isFile()) {
 				const kind = describeStats(info);
 				await handle.close().catch(() => undefined);
 				return refuse("not-regular", display, `${display} is a ${kind}; only regular files are read`);
 			}
-			if (!Number.isSafeInteger(info.size) || info.size < 0) {
+			if (info.size < 0n || info.size > BigInt(Number.MAX_SAFE_INTEGER)) {
 				await handle.close().catch(() => undefined);
 				return refuse("not-regular", display, `${display} has no trustworthy regular-file size`);
 			}
-			if (info.size > SAFE_READ_LIMITS.maxFileBytes) {
+			if (info.size > BigInt(SAFE_READ_LIMITS.maxFileBytes)) {
 				await handle.close().catch(() => undefined);
 				return refuse(
 					"too-large",
@@ -698,7 +716,7 @@ class PinnedDirectory implements SafeDirectory {
 			// otherwise name a same-owner host file outside the reviewed bundle.
 			// The check is on the opened inode; a later link does not redirect the
 			// pinned FD and cannot change which bytes this read returns.
-			if (info.nlink > 1) {
+			if (info.nlink > 1n) {
 				await handle.close().catch(() => undefined);
 				return refuse(
 					"hardlink",

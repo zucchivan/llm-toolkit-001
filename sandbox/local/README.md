@@ -768,12 +768,14 @@ byte identity and use-time verification.
 
 ## Result publication contract
 
-After exact-cgroup fencing, exclude reattachment and all other projection writers;
-scan the full projection using bounded descriptor-relative no-follow reads. Derive
-all additions/deletions/content/mode changes before filtering; protected/scope/
-ignored-output/scratch-masking violations refuse with no visible result change.
-Hidden base inputs are not deletions. Existing pure manifest/delta validation is
-not this scanner and is not a durable seal.
+After exact-cgroup fencing, exclude reattachment and all other projection writers
+for the entire scan. The host's `scanProjectionManifest` reads the full projection
+using bounded descriptor-relative no-follow reads and refuses observable changes
+on the pinned file descriptor between open and completion of the read. It returns
+the inventory in memory. Derive all additions/deletions/content/mode changes
+before filtering. Protected/scope/ignored-output/scratch-masking violations refuse
+with no visible result change. Hidden base inputs are excluded from the base
+projection used to compute deletions.
 
 Retain validated host-only sealed bytes bound to lease/base/controls/projection
 before import intent. Record the exact destination, expected ref state, seal digest
@@ -797,7 +799,7 @@ Authoritative strict paths/acceptance are in
 | S1 | Optional localLauncher parser/types/resolver selection and refusal/digest tests | **Implemented** with Node tooling; no Rust/asset prerequisite |
 | S2 | Rust crate/build inputs/fixed argv-FD-status ABI and real placement/FD/owner-loss proofs | Locked build and six real native canaries passed on the development host. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s2-merge-review-verification-2026-11-27). |
 | S3 | Bundle format/provenance/approval/install separation and offline fixture | Offline tools and fixture builder exercised with synthetic assets. D1 first-phase inventories matched for the earlier composer. Real fixture pins and qualification, final release evidence, live installation and enrollment remain pending. |
-| S4 | Full scan/writer exclusion/durable seal/private candidate-ref recovery | Pure inventory/delta preparation only |
+| S4 | Full scan/writer exclusion/durable seal/private candidate-ref recovery | Standalone host scanner and inventory/delta validation implemented. Writer exclusion, durable sealing and candidate-ref recovery remain pending. |
 | S5 | local.ts public lease wiring, in-namespace checks and real conformance | Not implemented; not certified |
 
 Existing helper ABI, lifecycle and manifest fixtures do not prove host containment.

@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import archiveFs from "node:fs";
 import { createHash } from "node:crypto";
-import { chmod, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, symlink, writeFile, rm, utimes } from "node:fs/promises";
+import { chmod, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, symlink, truncate, writeFile, rm, utimes } from "node:fs/promises";
 import stagingFs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -166,6 +166,56 @@ describe.skipIf(process.platform !== "linux")("host projection scan", () => {
 				case "case collision": await mkdir(join(root, "FILE")); break;
 			}
 			await expect(scanProjectionManifest(root, leaseId)).rejects.toThrow();
+		});
+	});
+
+	it.each([
+		{ change: "truncation", mutate: (path: string) => truncate(path, 2) },
+		{
+			change: "a same-size overwrite",
+			async mutate(path: string) {
+				const writer = await open(path, "r+");
+				try {
+					await writer.write("new!", 0);
+				} finally {
+					await writer.close();
+				}
+			},
+		},
+		{ change: "an executable mode change", mutate: (path: string) => chmod(path, 0o755) },
+	])("refuses $change after the file is opened", async ({ mutate }) => {
+		await withProjection(async (root) => {
+			const path = join(root, "file");
+			await writeFile(path, "data");
+			await chmod(path, 0o644);
+			// Give the overwrite a distinct mtime even on a coarse filesystem.
+			await utimes(path, 1, 1);
+			const openDirectory = safeRead.openSafeDirectory;
+			const observer = vi.spyOn(safeRead, "openSafeDirectory").mockImplementation(async (request) => {
+				const result = await openDirectory(request);
+				if (result.kind === "ok") {
+					const directory = result.value;
+					const openFile = directory.openFile.bind(directory);
+					directory.openFile = async (name) => {
+						const file = await openFile(name);
+						if (file.kind === "ok") {
+							try {
+								await mutate(path);
+							} catch (error) {
+								await file.value.close();
+								throw error;
+							}
+						}
+						return file;
+					};
+				}
+				return result;
+			});
+			try {
+				await expect(scanProjectionManifest(root, leaseId)).rejects.toThrow("file changed during read: file");
+			} finally {
+				observer.mockRestore();
+			}
 		});
 	});
 

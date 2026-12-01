@@ -904,10 +904,19 @@ preparatory durable journal/fence/reopen interface; interrupted `fencing` retrie
 kill/empty observation, and `fenced` reconciliation/import admission require a
 fresh population check and durably block uncertainty. UUID-child/schema/receipt
 checks do not yet establish complete cgroup identity/ownership or writer exclusion.
-`src/sandbox/manifest.ts` exports `validateSealedManifest`, `sealedManifestDigest`
-and `validateManifestDelta`: canonical bounded complete projected inventories and
-shared-control full additions/deletions/content/mode checks. They do not scan the
-filesystem, retain a durable seal or publish results. `guest-helper-main.ts`
+`src/sandbox/manifest.ts` exports `scanProjectionManifest(root, leaseId, limits?)`.
+On Linux it scans the entire private projection via bounded descriptor-relative,
+no-follow reads and returns an in-memory lease-bound inventory with canonical Git
+modes, file bytes and digests. The caller must fence the lease and exclude
+reattachment and all other writers for the entire scan. The scanner refuses
+observable changes between a file's opening and post-read metadata checks.
+Limits can be lowered from 100,000 entries (including directories), 32 MiB per
+file and 512 MiB total. Durable seal retention and result publication are
+separate caller responsibilities.
+
+`validateSealedManifest`, `sealedManifestDigest` and `validateManifestDelta`
+operate on in-memory inventories for canonical validation and full
+additions/deletions/content/mode checks against shared controls. `guest-helper-main.ts`
 exports the fixed ABI parser and bounded stdio adapter for the P02 helper; it is
 not launched by production. The SDK seam/readout version are unchanged.
 
@@ -937,8 +946,9 @@ The selected P03 result seam is immutable Git objects plus the existing private
 `refs/kit/<planRevision>/tasks/<taskId>/leases/<leaseId>/candidate` create-only CAS,
 with recorded destination/result/seal bindings and receipt-loss reconciliation.
 Git ref publication and journal writes are not one atomic transaction. No change
-to accepted integration refs or delivery ownership. Complete scan, writer exclusion,
-durable sealing and CAS/receipt integration still need implementation/proof.
+to accepted integration refs or delivery ownership. The standalone projection
+scanner is implemented. Writer exclusion, durable sealing and CAS/receipt
+integration still need implementation and proof.
 See [P03 slices S1–S5](engineering-plan/M1.md#p03-rust-launcher-and-versioned-bundle-amendment-operator-approved-2026-11-26)
 and [local operator status](../sandbox/local/README.md).
 
