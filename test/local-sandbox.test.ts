@@ -11,6 +11,7 @@ import { createInterface } from "node:readline";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LeaseLifecycle, type CgroupOps, type LeaseRecord } from "../src/sandbox/lease-lifecycle.ts";
 import { prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
+import { inspectCheckpointedWorkspace, resumeTask } from "../src/engine/workspace.ts";
 import { createTaskControls } from "../src/engine/controls.ts";
 import { createGuestStdioStream, parseGuestHelperArgs } from "../src/sandbox/guest-helper-main.ts";
 import * as safeRead from "../src/util/safe-read.ts";
@@ -507,11 +508,21 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 		const journal = join(state, `${lease.record.id}.json`);
 		const seal = join(state, `${lease.record.id}.seal`);
 		const ref = `refs/kit/${leaseId}/tasks/test-s4/leases/${lease.record.id}/candidate`;
+		const resume = () => {
+			const identity = {
+				planRevision: input.planRevision, definitionSha256: "a".repeat(64), prdSha256: "b".repeat(64),
+				baseCommit: null, baseBranch: null, prdPath: "PRD.md",
+			};
+			return {
+				resumeTask: () => resumeTask({ root: repo, oid: baseTree }, identity, input.taskId, workspaceId),
+				inspect: () => inspectCheckpointedWorkspace(repo, identity, input.taskId, workspaceId),
+			};
+		};
 		const reopen = () => LeaseLifecycle.reopen(state, lease.record.id, cgroups);
 		const start = async () => { await lease.createCgroup(); await lease.beginLaunch(); };
 		const fenceLease = async () => { await start(); await lease.fence(); };
 		const refs = () => git("for-each-ref", "--format=%(objectname)", ref);
-		return { repo, state, lease, input, projection, journal, seal, ref, git, fence, populated, attach, cgroups, materialize, reopen, start, fenceLease, refs };
+		return { repo, state, lease, input, projection, journal, seal, ref, git, fence, populated, attach, cgroups, materialize, reopen, start, fenceLease, refs, resume };
 	}
 
 	function interruptJournal(path: string, when: (next: LeaseRecord) => boolean, afterRename = false) {
@@ -589,7 +600,7 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 				await f.materialize(path);
 				await rm(join(path, "src", "keep"));
 			})).rejects.toThrow(/differs from its immutable base/);
-			expect(f.git("for-each-ref", "refs/kit")).toBe("");
+			expect(f.git("for-each-ref", "--format=%(refname)", "refs/kit").split("\n").filter((ref) => ref.endsWith("/candidate")).join("\n")).toBe("");
 		});
 	});
 
@@ -613,7 +624,7 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await lease.beginLaunch();
 			await lease.fence();
 			await expect(lease.publishCandidate(input)).rejects.toThrow(/new ignored output/);
-			expect(f.git("for-each-ref", "refs/kit/")).toBe("");
+			expect(f.git("for-each-ref", "--format=%(refname)", "refs/kit").split("\n").filter((ref) => ref.endsWith("/candidate")).join("\n")).toBe("");
 			expect(lease.record.candidateIntent).toBeUndefined();
 		});
 	});
@@ -737,12 +748,20 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 				spy.mockRestore();
 				expect(Boolean(f.refs())).toBe(["after-applied", "before-receipt", "after-receipt", "before-complete"].includes(point));
 				const prior = f.refs();
+				if (prior) {
+					f.git("update-ref", f.ref.replace(/candidate$/, "parent"), f.input.baseTree);
+					await expect(f.resume().resumeTask()).rejects.toThrow(/missing a durable receipt/);
+				}
 				await writeFile(join(f.projection, "src", "keep"), "post-seal change");
 				const reopened = await f.reopen();
 				await expect(reopened.publishCandidate({ ...f.input, taskId: "redirect" })).rejects.toThrow(/binding/);
 				const receipt = await reopened.publishCandidate(f.input);
 				expect(f.git("show", `${receipt.tree}:src/keep`)).toBe("sealed value");
-				if (prior) expect(receipt.tree).toBe(prior);
+				if (prior) {
+					expect(receipt.tree).toBe(prior);
+					expect((await f.resume().resumeTask()).frozenCandidateTree).toBe(prior);
+					expect((await f.resume().inspect()).candidate).toBe(prior);
+				}
 				expect(f.fence).toHaveBeenCalledTimes(2);
 			});
 		},
@@ -835,6 +854,9 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
 			spy.mockRestore();
 			expect(f.refs()).toBe(f.input.baseTree);
+			f.git("update-ref", f.ref.replace(/candidate$/, "parent"), f.input.baseTree);
+			await expect(f.resume().resumeTask()).rejects.toThrow(/missing a durable receipt/);
+			await expect(f.resume().inspect()).rejects.toThrow(/missing a durable receipt/);
 			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/no durable success proof/);
 			expect((await f.reopen()).record.phase).toBe("recovery-required");
 			expect(f.refs()).toBe(f.input.baseTree);
@@ -890,7 +912,7 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await lease.beginLaunch();
 			await lease.fence();
 			await expect(lease.publishCandidate(input)).rejects.toThrow(/denied task-tree path/);
-			expect(f.git("for-each-ref", "refs/kit")).toBe("");
+			expect(f.git("for-each-ref", "--format=%(refname)", "refs/kit").split("\n").filter((ref) => ref.endsWith("/candidate")).join("\n")).toBe("");
 			expect((await readdir(f.state)).filter((name) => name.endsWith(".seal"))).toEqual([]);
 		});
 	});

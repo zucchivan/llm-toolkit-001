@@ -156,5 +156,7 @@ verification remain in S3. [S3 acceptance evidence](evidence/M1-P03.md#s3-offlin
 S4 now binds the prepared projection, serializes host ownership, durably seals
 the fenced file set and recovers create-only publication of the lease's private
 candidate ref. [S4 evidence](evidence/M1-P03.md#s4-sealed-candidate-import)
-S5 wires the production adapter and runs the Bubblewrap/guest conformance lane.
+S5 now gates engine candidate consumption on a durable receipt issued by S4.
+Production launch, namespace admission and Bubblewrap/guest conformance remain
+pending.
 Packet closure requires real conformance and reviewer acceptance.

@@ -50,7 +50,7 @@ import type { ProgressEvent } from "./driver-events.ts";
 import type { JudgmentClient } from "../judgment/types.ts";
 import {
 	createTaskExecutionContext, discard as discardWorkspace, fenceWorkspace, freeze, materializeRead, openTask,
-	resumeTask, diffTaskTrees,
+	resumeTask, diffTaskTrees, inspectCheckpointedWorkspace,
 } from "./workspace.ts";
 import type { FencedWorkspace, ReadWorkspace, TaskExecutionContext, TaskWorkspaceLease } from "./workspace.ts";
 import type { FrozenCheckpointView } from "./receipts.ts";
@@ -847,6 +847,10 @@ export async function driveTaskWaves(
 		let startTree = active?.startTree;
 		if (!startTree) {
 			if (previousCheckpoint?.stage === "terminal" && previousCheckpoint.outcome === "retry" && previousCheckpoint.candidate) {
+				const leaseId = previousCheckpoint.leaseId;
+				if (!leaseId || (await inspectCheckpointedWorkspace(root, identity, current.id, leaseId)).candidate !== previousCheckpoint.candidate) {
+					throw new RecoveryRequiredError(`retry candidate for ${current.id} does not match its durable pin`);
+				}
 				startTree = previousCheckpoint.candidate;
 			} else {
 				startTree = await resolveTree(root, parent);

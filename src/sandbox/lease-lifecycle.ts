@@ -4,7 +4,7 @@ import fs, { lstat, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/p
 import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
-	buildCandidateTree, candidatePlan, createCandidateRef, directoryIdentity, readCandidateRef,
+	buildCandidateTree, candidatePlan, createCandidateRef, directoryIdentity, markLocalCandidate, readCandidateRef, recordLocalCandidateReceipt,
 	readCandidateSeal, requireSettledCandidateRef, stageCandidateSeal, syncCandidateDirectory, syncCandidateRef, verifyCandidateProjection,
 	type CandidateBinding, type CandidateInput, type CandidateIntent, type CandidateReceipt,
 } from "./local.ts";
@@ -107,6 +107,7 @@ export class LeaseLifecycle {
 			await assertPrivateDirectory(plan.projection);
 			if (await directoryIdentity(plan.projection) !== projection) throw new Error("candidate projection identity changed during preparation");
 			await verifyCandidateProjection(plan);
+			await markLocalCandidate(plan);
 			await this.save({ candidateBinding: { digest: plan.digest, projection } });
 			return plan.projection;
 		});
@@ -172,6 +173,7 @@ export class LeaseLifecycle {
 				await this.advance("imported", { manifestDigest: sealed.manifest.digest, resultDigest: receipt.sealDigest });
 			}
 			if (this.recordValue.phase === "imported") await this.advance("complete");
+			await recordLocalCandidateReceipt(plan, receipt);
 			return Object.freeze(receipt);
 		});
 	}

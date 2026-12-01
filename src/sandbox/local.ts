@@ -367,21 +367,76 @@ async function candidateRefDirectories(plan: CandidatePlan): Promise<string[]> {
 
 export async function readCandidateRef(plan: CandidatePlan): Promise<string | undefined> {
 	await candidateRefDirectories(plan);
-	const row = await gitText(plan.root, [
-		"for-each-ref", "--count=1", "--format=%(refname)%00%(objectname)%00%(symref)", plan.ref,
+	return await readDirectRef(plan.root, plan.ref);
+}
+
+async function readDirectRef(root: string, ref: string): Promise<string | undefined> {
+	const row = await gitText(root, [
+		"for-each-ref", "--count=1", "--format=%(refname)%00%(objectname)%00%(symref)", ref,
 	]);
 	if (row) {
 		const [name, oid, symbolic] = row.split("\0");
-		if (name !== plan.ref) throw new Error("candidate ref path is occupied");
+		if (name !== ref) throw new Error("candidate ref path is occupied");
 		if (symbolic) throw new Error("candidate destination is a symbolic ref");
 		if (symbolic !== "" || !oid) throw new Error("candidate ref observation failed");
 		return assertGitOid(oid);
 	}
 	// A dangling symref is omitted from for-each-ref. It still occupies the name.
-	const symbolic = await runGit(plan.root, ["symbolic-ref", "--quiet", plan.ref]);
+	const symbolic = await runGit(root, ["symbolic-ref", "--quiet", ref]);
 	if (symbolic.code === 0) throw new Error("candidate destination is a symbolic ref");
 	if (symbolic.code !== 1 || symbolic.signaledBy || symbolic.timedOut) throw new Error("candidate ref observation failed");
 	return undefined;
+}
+
+/** A pending marker distinguishes a local lease from a legacy host workspace on reopen. */
+export async function markLocalCandidate(plan: CandidatePlan): Promise<void> {
+	const marker = `${plan.ref}-local`;
+	const existing = await readDirectRef(plan.root, marker);
+	if (existing === undefined) {
+		await gitBytes(plan.root, [...FSYNC, "update-ref", "--no-deref", marker, plan.baseTree, "0".repeat(plan.baseTree.length)]);
+	} else if (existing !== plan.baseTree) {
+		throw new Error("local candidate marker conflicts with the prepared lease");
+	}
+	await syncCandidateRef(plan);
+}
+
+export async function recordLocalCandidateReceipt(plan: CandidatePlan, receipt: CandidateReceipt): Promise<void> {
+	const marker = `${plan.ref}-local`;
+	const bytes = Buffer.from(JSON.stringify([1, receipt.ref, receipt.tree, receipt.sealDigest]));
+	const oid = await gitText(plan.root, [...FSYNC, "hash-object", "-w", "--no-filters", "--stdin"], { input: bytes });
+	const fanout = join(plan.common, "objects", oid.slice(0, 2));
+	await syncCandidateDirectory(fanout).catch((error: NodeJS.ErrnoException) => {
+		// Git can reuse a previously packed object without creating a loose copy.
+		if (error.code !== "ENOENT") throw error;
+	});
+	await syncCandidateDirectory(join(plan.common, "objects"));
+	const pending = await readDirectRef(plan.root, marker);
+	if (pending === plan.baseTree || pending === undefined) {
+		await gitBytes(plan.root, [...FSYNC, "update-ref", "--no-deref", marker, oid, pending ?? "0".repeat(oid.length)]);
+	} else if (pending !== oid) {
+		throw new Error("local candidate receipt marker is missing or conflicting");
+	}
+	await syncCandidateRef(plan);
+}
+
+/** Shared by engine resume and operator resolution before exposing a candidate. */
+export async function readWorkspaceCandidate(root: string, ref: string): Promise<string | undefined> {
+	const candidate = await readDirectRef(root, ref);
+	const marker = await readDirectRef(root, `${ref}-local`);
+	if (!marker) return candidate;
+	if (await gitText(root, ["cat-file", "-t", marker]) !== "blob") {
+		throw new Error("local candidate is missing a durable receipt; recovery is required");
+	}
+	const bytes = await readBlob(root, marker);
+	const objectId = createHash(marker.length === 40 ? "sha1" : "sha256")
+		.update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+	if (objectId !== marker) throw new Error("local candidate receipt object identity mismatch");
+	const value: unknown = JSON.parse(bytes.toString("utf8"));
+	if (!Array.isArray(value) || value.length !== 4 || value[0] !== 1 || value[1] !== ref ||
+		!candidate || value[2] !== candidate || typeof value[3] !== "string" || !/^[a-f0-9]{64}$/.test(value[3])) {
+		throw new Error("local candidate receipt conflicts with the direct ref; recovery is required");
+	}
+	return candidate;
 }
 
 /** Git must hold the ref lock before the coordinator makes a commit possible. */

@@ -16,6 +16,8 @@ import {
 	readTreeEntries, resolveTree, writeTreeFromChanges, type GitOid, type GitTreeChange, type GitTreeEntry,
 } from "../util/git-objects.ts";
 
+import { readWorkspaceCandidate } from "../sandbox/local.ts";
+
 export type GitTreeSource = Readonly<{ root: string; oid: GitOid }>;
 type WorkspaceData = { root: string; parentTree: GitOid; scopeBaseTree: GitOid; privateRoot: string; projected: Map<string, { mode: "100644" | "100755"; oid: GitOid }>; excluded: string[]; refBase: string; prdPath: string; disposed: boolean; frozen: boolean };
 type ReadViewData = { root: string; privateRoot: string; projected: string[]; excluded: string[]; tree: GitOid; disposed: boolean };
@@ -354,7 +356,7 @@ export async function resumeTask(
 	}
 	const pinnedParent = await readRef(root, `${refBase}/parent`);
 	if (pinnedParent !== parentTree) throw new Error(`checkpointed workspace parent pin is ${pinnedParent ?? "absent"}, not ${parentTree}`);
-	const candidate = await readRef(root, `${refBase}/candidate`);
+	const candidate = await readWorkspaceCandidate(root, `${refBase}/candidate`);
 	if (!privateInfo && !candidate) throw new Error("checkpointed workspace and frozen candidate are both absent; recovery is required");
 	const defaultControls = createTaskControls({ root, targetPaths: [], prdPath: identity.prdPath });
 	const entries = await readTreeEntries(root, parentTree);
@@ -597,7 +599,7 @@ export async function inspectCheckpointedWorkspace(
 	if (info && (info.isSymbolicLink() || !info.isDirectory())) {
 		throw new Error("checkpointed workspace path was replaced by a non-directory or symbolic link");
 	}
-	const candidate = await readRef(actual, `${refBase}/candidate`);
+	const candidate = await readWorkspaceCandidate(actual, `${refBase}/candidate`);
 	return Object.freeze({
 		lease: info ? "present" as const : "absent" as const,
 		...(candidate ? { candidate } : {}),

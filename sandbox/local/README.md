@@ -826,6 +826,50 @@ in-flight journals without a recorded outcome require manual recovery. Keep the
 original journal and seal for diagnosis. Integration and delivery refs retain
 their existing owners.
 
+### Engine receipt and operator recovery
+
+Local candidate preparation writes a durable private `candidate-local` ref
+beside `candidate`. It initially points to the base tree and marks a pending
+receipt. After the host verifies the seal and direct candidate ref and commits
+the journal receipt, it atomically advances `candidate-local` to a receipt
+blob binding the exact candidate ref, tree and seal digest. Engine resume,
+retry and operator resolution check that receipt before consuming the tree.
+Keep both refs and the private state together for recovery.
+
+Use a trusted Git executable and a private copy of the original
+`CandidateInput` JSON outside the checkout. The following commands inspect
+the two refs and replay the existing S4 publication API. Run the Node command
+from the built kit installation with its trusted Git selection in effect.
+Set `lease_state` to the original host-owned journal directory and `lease_id`
+to the checkpointed UUID.
+
+```bash
+candidate_ref="refs/kit/${plan_revision}/tasks/${task_id}/leases/${lease_id}/candidate"
+"$trusted_git" -C "$checkout" for-each-ref \
+  --format='%(refname) %(objectname) %(objecttype) %(symref)' \
+  "$candidate_ref" "${candidate_ref}-local"
+
+"$trusted_node" --input-type=module - "$lease_state" "$lease_id" "$candidate_input" <<'JS'
+import { readFile } from "node:fs/promises";
+import { LeaseLifecycle } from "./dist/sandbox/lease-lifecycle.js";
+const [state, id, inputFile] = process.argv.slice(2);
+const input = JSON.parse(await readFile(inputFile, "utf8"));
+const lease = await LeaseLifecycle.reopen(state, id);
+console.log(JSON.stringify(await lease.publishCandidate(input)));
+JS
+```
+
+This replay is for an existing durable seal. An unsealed projection requires
+the original native revoke-and-fence binding before a rescan. If Git may have
+committed but the journal contains only `prepared`, replay first tests whether
+the Git transaction has settled. A held ref lock requires waiting for the
+original transaction to exit before retrying the same replay. Once settled,
+an absent durable success record still requires operator recovery even when the
+visible ref matches the expected tree. Preserve the journal, seal and both refs
+for investigation. Leave the wave blocked and retain its original lease identity.
+Never edit the journal, move or delete the refs, or synthesize the receipt to
+clear this condition.
+
 ## Implementation dispatch
 
 Authoritative strict paths/acceptance are in
@@ -837,7 +881,7 @@ Authoritative strict paths/acceptance are in
 | S2 | Rust crate/build inputs/fixed argv-FD-status ABI and real placement/FD/owner-loss proofs | Locked build and six real native canaries passed on the development host. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s2-merge-review-verification-2026-11-27). |
 | S3 | Bundle format/provenance/approval/install separation and offline fixture | Offline tools and fixture builder exercised with synthetic assets. D1 first-phase inventories matched for the earlier composer. Real fixture pins and qualification, final release evidence, live installation and enrollment remain pending. |
 | S4 | Full scan/writer exclusion/durable seal/private candidate-ref recovery | Host staging and Git publication exercised with real repositories and a synthetic cgroup boundary. [Evidence](../../docs/engineering-plan/evidence/M1-P03.md#s4-sealed-candidate-import). |
-| S5 | local.ts public lease wiring, in-namespace checks and real conformance | Not implemented; not certified |
+| S5 | Production lease wiring, in-namespace checks and real conformance | Engine consumption and publication recovery require an S4 receipt. Production launch and real conformance remain pending. |
 
 Existing helper ABI, lifecycle and manifest fixtures do not prove host containment.
 S1 does not execute native code, add runtime npm dependencies, select production
