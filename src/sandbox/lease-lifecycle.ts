@@ -14,6 +14,7 @@ import {
 } from "./local.ts";
 
 export type LeasePhase = "intent" | "cgroup-created" | "launching" | "attached" | "fencing" | "fenced" | "importing" | "imported" | "complete" | "not-launched" | "recovery-required";
+export type CandidatePublicationMilestone = "sealed" | "import-intent" | "git-committed" | "applied" | "imported";
 export type LeaseRole = "planner" | "implementer" | "verifier" | "gate" | "probe";
 type NativeIntent = Readonly<{
 	boot: string;
@@ -213,7 +214,7 @@ export class LeaseLifecycle {
 	}
 
 	/** Publish or recover this lease's one private result using only its durable seal after sealing. */
-	async publishCandidate(input: CandidateInput): Promise<CandidateReceipt> {
+	async publishCandidate(input: CandidateInput, observe?: (milestone: CandidatePublicationMilestone) => Promise<void>): Promise<CandidateReceipt> {
 		return await this.withOwner(async () => {
 			const { id, phase, candidateBinding: binding } = this.recordValue;
 			if (!binding || !["fenced", "importing", "imported", "complete"].includes(phase) ||
@@ -239,6 +240,7 @@ export class LeaseLifecycle {
 				const staged = await stageCandidateSeal(plan, binding);
 				sealed = staged;
 				tree = staged.tree;
+				await observe?.("sealed");
 			} else {
 				tree = await buildCandidateTree(plan, sealed.manifest).catch((error: unknown) => this.blockCandidate(error));
 			}
@@ -248,6 +250,7 @@ export class LeaseLifecycle {
 				if (phase !== "fenced") return await this.blockCandidate(new Error("candidate import intent is missing"));
 				intent = { ...receipt, expectedOld: null, attempted: false };
 				await this.advance("importing", { candidateIntent: intent });
+				await observe?.("import-intent");
 			}
 			if (intent.ref !== receipt.ref || intent.tree !== receipt.tree || intent.sealDigest !== receipt.sealDigest) {
 				return await this.blockCandidate(new Error("candidate import intent conflicts with the retained result"));
@@ -255,22 +258,25 @@ export class LeaseLifecycle {
 			if (this.recordValue.manifestDigest !== undefined && this.recordValue.manifestDigest !== sealed.manifest.digest) {
 				return await this.blockCandidate(new Error("candidate receipt conflicts with the retained manifest"));
 			}
-			const observe = () => readCandidateRef(plan).catch((error: unknown) => this.blockCandidate(error));
+			const observeRef = () => readCandidateRef(plan).catch((error: unknown) => this.blockCandidate(error));
 			if (!intent.attempted) {
-				if (await observe() !== undefined) return await this.blockCandidate(new Error("candidate ref already exists before the create attempt"));
+				if (await observeRef() !== undefined) return await this.blockCandidate(new Error("candidate ref already exists before the create attempt"));
 				const attempt = { ...intent, attempted: true, publication: "pending" } as const;
 				await this.save({ candidateIntent: attempt });
 				if (!await createCandidateRef(plan, tree, () => this.save({ candidateIntent: { ...attempt, publication: "prepared" } }))) {
 					return await this.blockCandidate(new Error("candidate ref create was rejected by Git"));
 				}
+				await observe?.("git-committed");
 				await this.save({ candidateIntent: { ...attempt, publication: "applied" } });
+				await observe?.("applied");
 			}
-			if (await observe() !== tree) {
+			if (await observeRef() !== tree) {
 				return await this.blockCandidate(new Error("candidate ref is missing or conflicting after the create attempt"));
 			}
 			await syncCandidateRef(plan);
 			if (this.recordValue.phase === "importing") {
 				await this.advance("imported", { manifestDigest: sealed.manifest.digest, resultDigest: receipt.sealDigest });
+				await observe?.("imported");
 			}
 			if (this.recordValue.phase === "imported") await this.advance("complete");
 			await recordLocalCandidateReceipt(plan, receipt);

@@ -5,9 +5,9 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "../src/engine/kit.ts";
-import { recoverLocalLease, runLocalLease, type CandidateInput } from "../src/sandbox/local.ts";
-import { readBlob, readTreeEntries } from "../src/util/git-objects.ts";
-import { conformanceFixture } from "./sandbox-fixture.ts";
+import { candidatePlan, readWorkspaceCandidate, recoverLocalLease, runLocalLease, type CandidateInput } from "../src/sandbox/local.ts";
+import { readBlob, readRef, readTreeEntries } from "../src/util/git-objects.ts";
+import { conformanceFixture, type ConformanceStop } from "./sandbox-fixture.ts";
 
 const real = process.env.KIT_TEST_BACKEND === "local";
 
@@ -97,12 +97,23 @@ describe.skipIf(!real)("qualified Linux local backend", () => {
 		expect(await recoverLocalLease(input.state, input.leaseId, input.candidate)).toEqual({ phase: "fenced" });
 	}, 120_000);
 
-	it.each(["intent", "workload"] as const)("reconciles controller death at %s without rerunning the guest", async (stop) => {
+	it.each([
+		{ stop: "intent", phase: "intent", result: "not-launched", published: false },
+		{ stop: "cgroup-created", phase: "cgroup-created", result: "not-launched", published: false },
+		{ stop: "placed", phase: "launching", result: "fenced", published: false },
+		{ stop: "workload", phase: "attached", result: "fenced", published: false },
+		{ stop: "fenced", phase: "fenced", result: "complete", published: false },
+		{ stop: "sealed", phase: "fenced", result: "complete", published: false },
+		{ stop: "import-intent", phase: "importing", result: "complete", published: false },
+		{ stop: "git-committed", phase: "importing", result: "recovery-required", published: true },
+		{ stop: "applied", phase: "importing", result: "complete", published: true },
+		{ stop: "imported", phase: "imported", result: "complete", published: true },
+	] satisfies { stop: ConformanceStop; phase: string; result: string; published: boolean }[])("reconciles controller death at $stop without rerunning the guest", async ({ stop, phase, result, published }) => {
 		const controller = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
 			'import { conformanceController } from "./test/sandbox-fixture.ts"; await conformanceController(process.argv[1], process.argv[2]);',
 			process.env.KIT_TEST_LOCAL_INPUT!, stop,
 		], { env: {}, stdio: ["ignore", "ignore", "inherit", "ipc"] });
-		const exited = new Promise((done) => controller.once("close", done));
+		const exited = new Promise<NodeJS.Signals | null>((done) => controller.once("close", (_code, signal) => done(signal)));
 		let timer: ReturnType<typeof setTimeout>;
 		try {
 			const retained = await Promise.race([
@@ -112,15 +123,55 @@ describe.skipIf(!real)("qualified Linux local backend", () => {
 					timer = setTimeout(() => reject(new Error("conformance controller did not reach its stop point")), 60_000);
 				}),
 			]);
-			controller.kill("SIGKILL");
-			await exited;
 			const { state, leaseId, candidate } = retained;
-			const journal = JSON.parse(await readFile(join(state, `${leaseId}.json`), "utf8"));
-			expect(journal.phase).toBe(stop === "intent" ? "intent" : "attached");
-			expect(await recoverLocalLease(state, leaseId, candidate)).toEqual({
-				phase: stop === "intent" ? "not-launched" : "fenced",
-			});
-			if (stop === "workload") expect(await readFile(join(journal.cgroupPath, "cgroup.events"), "utf8")).toMatch(/^populated 0$/m);
+			const journalFile = join(state, `${leaseId}.json`);
+			const atStop = JSON.parse(await readFile(journalFile, "utf8"));
+			expect(atStop.phase).toBe(phase);
+			if (stop === "placed" || stop === "workload") {
+				expect(await readFile(join(atStop.cgroupPath, "cgroup.events"), "utf8")).toMatch(/^populated 1$/m);
+			}
+			expect(controller.kill("SIGKILL")).toBe(true);
+			expect(await exited).toBe("SIGKILL");
+			const plan = await candidatePlan(state, leaseId, candidate);
+			const journal = JSON.parse(await readFile(journalFile, "utf8"));
+			expect(journal).toEqual(atStop);
+			if (stop === "import-intent") expect(journal.candidateIntent.attempted).toBe(false);
+			if (published) expect(journal.candidateIntent.publication).toBe(stop === "git-committed" ? "prepared" : "applied");
+			const visible = await readRef(plan.root, plan.ref);
+			if (published) expect(visible).toBe(journal.candidateIntent.tree);
+			else expect(visible).toBeUndefined();
+			await expect(readWorkspaceCandidate(plan.root, plan.ref, visible, "local")).rejects.toThrow(/missing a durable receipt/);
+
+			if (stop === "placed") {
+				expect(journal.native.completed).toBeUndefined();
+				expect(await readFile(join(plan.projection, "src/canary.txt"), "utf8")).toBe("local fixture\n");
+			}
+
+			if (result === "recovery-required") {
+				await expect(recoverLocalLease(state, leaseId, candidate)).rejects.toThrow(/no durable success proof/);
+				expect(JSON.parse(await readFile(journalFile, "utf8")).phase).toBe(result);
+				expect(await readRef(plan.root, plan.ref)).toBe(visible);
+				await expect(readWorkspaceCandidate(plan.root, plan.ref, visible, "local")).rejects.toThrow(/missing a durable receipt/);
+				expect(await readFile(join(journal.cgroupPath, "cgroup.events"), "utf8")).toMatch(/^populated 0$/m);
+				return;
+			}
+
+			const recovered = await recoverLocalLease(state, leaseId, candidate);
+			if (result === "complete") {
+				expect(recovered.phase).toBe("complete");
+				expect(recovered.receipt?.ref).toBe(plan.ref);
+				if (journal.candidateIntent) expect(recovered.receipt?.sealDigest).toBe(journal.candidateIntent.sealDigest);
+				const tree = recovered.receipt!.tree;
+				if (visible) expect(tree).toBe(visible);
+				expect(await readWorkspaceCandidate(plan.root, plan.ref, tree, "local")).toBe(tree);
+				const entries = await readTreeEntries(plan.root, tree);
+				const canary = entries.find((entry) => entry.path === "src/canary.txt");
+				expect((await readBlob(plan.root, canary!.oid)).toString()).toBe("crash canary");
+			} else {
+				expect(recovered).toEqual({ phase: result });
+				expect(await readRef(plan.root, plan.ref)).toBeUndefined();
+			}
+			if (stop !== "intent") expect(await readFile(join(journal.cgroupPath, "cgroup.events"), "utf8")).toMatch(/^populated 0$/m);
 		} finally {
 			clearTimeout(timer!);
 			controller.kill("SIGKILL");

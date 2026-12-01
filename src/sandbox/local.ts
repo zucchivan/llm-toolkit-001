@@ -11,7 +11,7 @@ import { assertManifestPath, MANIFEST_MAX_TOTAL_BYTES, parseLocalBundleManifest,
 import { buildGitEnvironment, currentTrustedInstallation, gitHardeningArgs, requireTrustedTool, selectInstallation } from "./trusted-exec.ts";
 import { admitBackend, BASE_GUEST_ENV, isInsideOrEqual, resolveProjectGrant } from "./policy.ts";
 import type { HostProfile } from "./types.ts";
-import { LeaseLifecycle, type LeaseRole } from "./lease-lifecycle.ts";
+import { LeaseLifecycle, type CandidatePublicationMilestone, type LeaseRole } from "./lease-lifecycle.ts";
 import { GuestEnv } from "./guest-env.ts";
 import {
 	createGuestStdioStream, LOCAL_CONTROL_LIBRARY, LOCAL_NAMESPACE_NAMES,
@@ -121,8 +121,13 @@ export interface LocalLeaseInput extends LocalRuntimeInput {
 
 const LOCAL_SCRATCH = new Set(["coverage", "dist", "build", ".cache"]);
 
+/** Host-only observation points for deterministic crash testing of the native adapter. */
+export type LocalLeaseMilestone = "cgroup-created" | "placed" | "fenced" | CandidatePublicationMilestone;
+type ObserveLocalLease = (milestone: LocalLeaseMilestone) => Promise<void>;
+
 export async function runLocalLease<T>(
 	input: LocalLeaseInput, work: (env: GuestEnv, signal: AbortSignal) => Promise<T>,
+	observe?: ObserveLocalLease,
 ): Promise<{ value: T; receipt?: CandidateReceipt }> {
 	let lease: LeaseLifecycle;
 	let admitted = false;
@@ -149,6 +154,7 @@ export async function runLocalLease<T>(
 		const hostNamespaces = await Promise.all(LOCAL_NAMESPACE_NAMES.map((name) => readlink(`/proc/self/ns/${name}`)));
 		await checkpointBackend({ leaseId, workspaceBackend: "local" });
 		await lease.createCgroup();
+		await observe?.("cgroup-created");
 		value = await lease.runNative(argv, timeoutMs, async ({ input, output, signal, admit }) => {
 			const stream = createGuestStdioStream(input, output);
 			const env = new GuestEnv({
@@ -156,6 +162,7 @@ export async function runLocalLease<T>(
 				validateHandshake: (proof) => validateLocalHandshake(proof, hostNamespaces, readonly, runtime),
 			});
 			await env.ready;
+			await observe?.("placed");
 			await admit();
 			admitted = true;
 			return await work(env, signal);
@@ -164,7 +171,11 @@ export async function runLocalLease<T>(
 		if (admitted) throw error;
 		throw new LocalContainmentUnavailable(error);
 	}
-	if (role === "implementer") return { value, receipt: await lease.publishCandidate(candidate) };
+	await observe?.("fenced");
+	if (role === "implementer") {
+		const receipt = await lease.publishCandidate(candidate, observe);
+		return { value, receipt };
+	}
 	await lease.complete();
 	return { value };
 }

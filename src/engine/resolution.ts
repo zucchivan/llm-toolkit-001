@@ -384,7 +384,9 @@ export async function runResolution(kit: LoopAndLock, request: ResolutionRequest
 	if (!checkpoint.leaseId) {
 		throw new ResolutionRefusal(`task ${task.id} wave ${checkpoint.wave} checkpoint carries no owned workspace identity — recovery cannot be verified; ${remedyRun()}`);
 	}
-	const workspace = await inspectCheckpointedWorkspace(root, identity, task.id, checkpoint.leaseId, checkpoint.candidate, checkpoint.workspaceBackend);
+	const workspace = await inspectCheckpointedWorkspace(root, identity, task.id, checkpoint.leaseId, checkpoint.candidate, checkpoint.workspaceBackend).catch((error: unknown) => {
+		throw new ResolutionRefusal(`cannot verify the retained workspace: ${(error as Error).message}; ${remedyRun()}`);
+	});
 	if (!prior && workspace.lease !== "absent") {
 		throw new ResolutionRefusal(
 			`task ${task.id} wave ${checkpoint.wave}'s private workspace lease is still present — the wave is not fenced; stop any live writer and rerun \`run\` to finish disposal; ${remedyRun()}`,

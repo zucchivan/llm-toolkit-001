@@ -840,8 +840,10 @@ retry and operator resolution check that receipt before consuming the tree.
 Keep both refs and the private state together for recovery. The legacy host
 freeze records its own `candidate-host` ref in the candidate transaction.
 Existing host freezes can reopen using an already recorded engine checkpoint
-for that same tree. A bare ref with neither publication record nor a durable
-engine checkpoint requires recovery.
+for that same tree. On upgrade, a legacy host wave interrupted after writing
+its candidate ref and before checkpointing that exact tree requires operator
+recovery. Retain the ref and its checkpoint for investigation. The upgraded
+engine cannot establish the candidate's origin from the bare ref.
 
 Use a trusted Git executable and a private copy of the original
 `CandidateInput` JSON outside the checkout. The following commands inspect
@@ -943,7 +945,15 @@ followed by LF, a tracked `PROMPT.md`, and no tracked `dist` entries.
 Set `stateParent` to an approved private mode-0700 directory outside both
 checkouts. The conformance lane creates private candidate refs in the
 disposable repository and retains per-case journals and cgroups for review.
-Run from the approved delegated cgroup on the qualified host.
+Its controller-death cases stop at intent, cgroup creation, placement before
+admission, admitted workload, fencing, sealing, import intent, Git commit
+before recorded success, recorded Git success and import before the engine
+receipt. The placement case holds the
+controller before admission and checks that the projected file and candidate
+ref remain unchanged. The publication cases reopen the exact UUID and check
+the recovered tree and receipt. Without durable Git success, they check that
+reopen blocks and preserves the visible ref. Run from the approved delegated
+cgroup on the qualified host.
 
 ## Implementation dispatch
 

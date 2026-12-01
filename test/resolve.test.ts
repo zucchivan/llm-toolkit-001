@@ -31,12 +31,12 @@ import {
 	runResolution, loadResolutionEvidence, validateResolutionReason, resolutionOperationId,
 	ResolutionRefusal, RESOLUTION_EVIDENCE_MAX_BYTES, RESOLUTION_REASON_MAX,
 } from "../src/engine/resolution.ts";
-import { ReceiptsDoc } from "../src/engine/receipts.ts";
+import { latestCheckpoint, ReceiptsDoc } from "../src/engine/receipts.ts";
 import type { ReceiptsDocValue } from "../src/engine/receipts.ts";
 import { HandoffDoc } from "../src/engine/infos.ts";
 import { publishHandoffNote } from "../src/engine/handoffs.ts";
 import { BACKGROUND_CONTEXT } from "../src/engine/kit.ts";
-import { readCommit, readRef } from "../src/util/git-objects.ts";
+import { readCommit, readRef, runGit } from "../src/util/git-objects.ts";
 import { runCli } from "./plan-revision-helpers.ts";
 
 beforeEach(() => {
@@ -352,6 +352,58 @@ describe("resolve --retry: one fresh retry cycle from the accepted head", () => 
 // ---------------------------------------------------------------------------
 // --accept-tree
 // ---------------------------------------------------------------------------
+
+it.each(["accept-tree", "retry"] as const)("blocks %s with a visible local candidate and no receipt after reopen", async (action) => {
+	const fixture = await quarantinedByNeedsHuman();
+	const { root, revision, models } = fixture;
+	let kit: Kit | undefined = fixture.kit;
+	try {
+		const wave = { planRevision: revision, taskId: "t1", wave: 1, stage: "terminal" } as const;
+		const before = receiptsOf(await kit.loop.harness.snapshot(ReceiptsDoc, BACKGROUND_CONTEXT));
+		const checkpoint = latestCheckpoint(before, wave)!.value;
+		const candidate = retainedCandidate(before, revision, "t1");
+		const acceptedRef = `refs/kit/${revision}/accepted`;
+		const candidateRef = `refs/kit/${revision}/tasks/t1/leases/${checkpoint.leaseId}/candidate`;
+		if (action === "retry") {
+			await runResolution(kit, { planRevision: revision, taskId: "t1", action, reason: "reviewed retry" });
+		}
+		const current = receiptsOf(await kit.loop.harness.snapshot(ReceiptsDoc, BACKGROUND_CONTEXT));
+		const terminal = latestCheckpoint(current, wave)!.value;
+		// Model an interrupted local publication while retaining the exact candidate OID.
+		expect((await runGit(root, ["update-ref", "-d", `${candidateRef}-host`, candidate])).code).toBe(0);
+		expect(await readRef(root, candidateRef)).toBe(candidate);
+		await commitState(kit, { checkpoints: [{ ...terminal, candidate, workspaceBackend: "local" }] });
+
+		await kit.loop.close();
+		kit.lock.release();
+		kit = undefined;
+		kit = await openProjectHarness(root, "test", { modelsOverride: models.models });
+
+		const calls = models.faux.state.callCount;
+		const head = await readRef(root, acceptedRef);
+		const receipts = await kit.loop.harness.snapshot(ReceiptsDoc, BACKGROUND_CONTEXT);
+		if (action === "retry") {
+			const run = await runWaves(kit, { tasksFilter: [] });
+			expect(run.exit).toBe("recovery-required");
+		} else {
+			const file = await evidenceFile([{ id: "1", status: "pass", evidence: [{ kind: "gate", id: "gate-ok" }] }]);
+			await expect(runResolution(kit, {
+				planRevision: revision, taskId: "t1", action, tree: candidate,
+				evidence: await loadResolutionEvidence(file), reason: "reviewed candidate evidence",
+			})).rejects.toThrow(/missing a durable receipt/);
+		}
+		expect(models.faux.state.callCount).toBe(calls);
+		expect(await readRef(root, acceptedRef)).toBe(head);
+		expect(await readRef(root, candidateRef)).toBe(candidate);
+		expect(await kit.loop.harness.snapshot(ReceiptsDoc, BACKGROUND_CONTEXT)).toEqual(receipts);
+		expect((await readSessionState(kit.loop.harness)).router.tasks[0]).toMatchObject({
+			status: action === "retry" ? "todo" : "quarantined", waveCount: 1,
+		});
+	} finally {
+		await kit?.loop.close();
+		kit?.lock.release();
+	}
+});
 
 describe("resolve --accept-tree: a human acceptance of a needs_human candidate", () => {
 	it("requires the retained tree, records human authority, integrates locally, and leaves publication to run", async () => {

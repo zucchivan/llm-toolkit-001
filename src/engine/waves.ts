@@ -850,8 +850,12 @@ export async function driveTaskWaves(
 		if (!startTree) {
 			if (previousCheckpoint?.stage === "terminal" && previousCheckpoint.outcome === "retry" && previousCheckpoint.candidate) {
 				const leaseId = previousCheckpoint.leaseId;
-				if (!leaseId || (await inspectCheckpointedWorkspace(root, identity, current.id, leaseId, previousCheckpoint.candidate, previousCheckpoint.workspaceBackend)).candidate !== previousCheckpoint.candidate) {
-					throw new RecoveryRequiredError(`retry candidate for ${current.id} does not match its durable pin`);
+				try {
+					if (!leaseId || (await inspectCheckpointedWorkspace(root, identity, current.id, leaseId, previousCheckpoint.candidate, previousCheckpoint.workspaceBackend)).candidate !== previousCheckpoint.candidate) {
+						throw new Error("candidate does not match its durable pin");
+					}
+				} catch (error) {
+					throw new RecoveryRequiredError(`retry candidate for ${current.id}: ${(error as Error).message}`);
 				}
 				startTree = previousCheckpoint.candidate;
 			} else {

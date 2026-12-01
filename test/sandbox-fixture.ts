@@ -5,7 +5,7 @@ import { readHostProfile } from "../src/sandbox/host-profile.ts";
 import { isInsideOrEqual } from "../src/sandbox/policy.ts";
 import { readSafeFile, requireSafeRead } from "../src/util/safe-read.ts";
 import { resolveTree } from "../src/util/git-objects.ts";
-import { runLocalLease, type LocalLeaseInput } from "../src/sandbox/local.ts";
+import { runLocalLease, type LocalLeaseInput, type LocalLeaseMilestone } from "../src/sandbox/local.ts";
 import { BACKGROUND_CONTEXT } from "../src/engine/kit.ts";
 
 async function writeCheckpoint(state: string, name: string, value: unknown): Promise<void> {
@@ -71,29 +71,35 @@ export async function conformanceFixture(path: string | undefined) {
 }
 
 /** Separate controller process for native owner-loss conformance. */
-export async function conformanceController(record: string, stop: "intent" | "workload"): Promise<void> {
+export type ConformanceStop = "intent" | "workload" | LocalLeaseMilestone;
+
+export async function conformanceController(record: string, stop: ConformanceStop): Promise<void> {
 	const fixture = await conformanceFixture(record);
 	const input = await fixture.lease("implementer");
 	const ready = () => process.send!({ state: input.state, leaseId: input.leaseId, candidate: input.candidate });
+	const pause = async () => {
+		ready();
+		process.on("disconnect", () => {});
+		await new Promise<void>(() => {});
+	};
 	await runLocalLease({
 		...input,
 		checkpointBackend: async (binding) => {
 			await input.checkpointBackend(binding);
-			if (stop === "intent") {
-				ready();
-				process.on("disconnect", () => {}); // Keep the controller alive until the test kills it.
-				await new Promise<void>(() => {});
-			}
+			if (stop === "intent") await pause();
 		},
 	}, async (env) => {
-		const result = await env.exec(["/opt/kit/bin/node", "-e", `
+		const result = await env.exec(["/opt/kit/bin/node", "-e", stop === "workload" ? `
 			const { spawn } = require("node:child_process");
 			const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
 				detached: true, stdio: "ignore",
 			});
 			child.once("spawn", () => console.log("descendant started"));
 			setInterval(() => {}, 1000);
-		`], { onOutput: (text) => { if (text.includes("descendant started")) ready(); } }, BACKGROUND_CONTEXT);
+		` : 'require("node:fs").writeFileSync("/work/src/canary.txt", "crash canary")'], { onOutput: (text) => { if (text.includes("descendant started")) ready(); } }, BACKGROUND_CONTEXT);
 		if (!result.ok) throw result.error;
+		if (result.value.exitCode !== 0) throw new Error("conformance canary failed");
+	}, async (milestone) => {
+		if (milestone === stop) await pause();
 	});
 }
