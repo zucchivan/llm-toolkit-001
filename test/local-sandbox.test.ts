@@ -55,6 +55,15 @@ function manifest(path = "src/main.ts", bytes = new TextEncoder().encode("export
 }
 
 describe("sealed lease manifest", () => {
+	it("preserves the canonical digest for empty and unsorted inventories", () => {
+		const files = [
+			manifest("z.txt", new Uint8Array()).files[0]!,
+			{ ...manifest("a/run", Uint8Array.of(0, 255)).files[0]!, mode: 0o100755 as const },
+		];
+		expect(sealedManifestDigest(leaseId, files)).toBe("66d907bd2e9195d7672f7523fde9d11ae655cacee6ee629adf0185ccb7bd9036");
+		expect(sealedManifestDigest(leaseId, [])).toBe("fc7eb224ef93e1424a194501d9ea7d5a141bbd248972e2d5e48d0469d4a03cb7");
+	});
+
 	it("validates the complete lease-bound file set and copies its bytes", () => {
 		const input = manifest();
 		const validated = validateSealedManifest(input, leaseId);
