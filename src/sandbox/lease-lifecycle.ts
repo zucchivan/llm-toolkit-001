@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { constants, readFileSync } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import fs, { lstat, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import {
+	buildCandidateTree, candidatePlan, createCandidateRef, directoryIdentity, readCandidateRef,
+	readCandidateSeal, stageCandidateSeal, syncCandidateDirectory, syncCandidateRef, verifyCandidateProjection,
+	type CandidateBinding, type CandidateInput, type CandidateIntent, type CandidateReceipt,
+} from "./local.ts";
 
 export type LeasePhase = "intent" | "cgroup-created" | "launching" | "attached" | "fencing" | "fenced" | "importing" | "imported" | "complete" | "not-launched" | "recovery-required";
 export type LeaseRole = "planner" | "implementer" | "verifier" | "gate" | "probe";
@@ -16,6 +22,8 @@ export interface LeaseRecord {
 	manifestDigest?: string;
 	resultDigest?: string;
 	recoveryReason?: string;
+	candidateBinding?: CandidateBinding;
+	candidateIntent?: CandidateIntent;
 }
 
 export interface CgroupOps {
@@ -24,6 +32,8 @@ export interface CgroupOps {
 	kill(path: string): Promise<void>;
 	populated(path: string): Promise<boolean>;
 	remove(path: string): Promise<void>;
+	/** Trusted S2 gate operation on the pinned cgroup. Must durably revoke launch, kill and observe emptiness. */
+	revokeAndFence?(path: string): Promise<void>;
 }
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -45,7 +55,7 @@ const NEXT: Readonly<Record<LeasePhase, readonly LeasePhase[]>> = {
 /** Durable host journal. Guest input is never accepted as a phase or fence observation. */
 export class LeaseLifecycle {
 	private constructor(private readonly root: string, private recordValue: LeaseRecord, private readonly cgroups: CgroupOps) {}
-	get record(): Readonly<LeaseRecord> { return Object.freeze({ ...this.recordValue }); }
+	get record(): Readonly<LeaseRecord> { return Object.freeze(structuredClone(this.recordValue)); }
 
 	static async create(root: string, role: LeaseRole, cgroupPath: string, cgroups: CgroupOps = new LinuxCgroupOps()): Promise<LeaseLifecycle> {
 		if (!isRole(role) || !isCanonicalAbsolutePath(cgroupPath)) throw new Error("invalid lease intent");
@@ -59,91 +69,217 @@ export class LeaseLifecycle {
 
 	static async reopen(root: string, id: string, cgroups: CgroupOps = new LinuxCgroupOps()): Promise<LeaseLifecycle> {
 		if (!UUID_V4.test(id)) throw new Error("invalid lease UUID");
-		const file = join(root, `${id}.json`);
-		const record = decodeRecord(JSON.parse(await readFile(file, "utf8")), id);
+		await assertPrivateDirectory(root);
+		const record = await loadRecord(root, id);
 		return new LeaseLifecycle(root, record, cgroups);
 	}
 
 	async createCgroup(): Promise<void> {
-		this.requirePhase("intent");
-		await this.cgroups.create(this.recordValue.cgroupPath);
-		await this.advance("cgroup-created");
+		await this.withOwner(async () => {
+			this.requirePhase("intent");
+			await this.cgroups.create(this.recordValue.cgroupPath);
+			await this.advance("cgroup-created");
+		});
 	}
 
-	async beginLaunch(): Promise<void> { await this.advance("launching"); }
+	async beginLaunch(): Promise<void> { await this.withOwner(() => this.advance("launching")); }
 	async attach(pid: number): Promise<void> {
-		this.requirePhase("launching");
-		if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("invalid launcher pid");
-		await this.cgroups.writePid(this.recordValue.cgroupPath, pid);
-		await this.advance("attached");
+		await this.withOwner(async () => {
+			this.requirePhase("launching");
+			if (this.recordValue.candidateBinding) throw new Error("candidate leases require the native placement gate");
+			if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("invalid launcher pid");
+			await this.cgroups.writePid(this.recordValue.cgroupPath, pid);
+			await this.advance("attached");
+		});
+	}
+
+	/** Provision the only host-writable projection before launch. The callback must close every writer before returning. */
+	async prepareCandidate(input: CandidateInput, materialize: (projection: string) => Promise<void>): Promise<string> {
+		return await this.withOwner(async () => {
+			this.requirePhase("intent");
+			if (process.platform !== "linux" || this.recordValue.role !== "implementer" || this.recordValue.candidateBinding || !this.cgroups.revokeAndFence) {
+				throw new Error("candidate preparation requires a fresh implementer lease and a native revocation gate");
+			}
+			const plan = await candidatePlan(this.root, this.recordValue.id, input);
+			await mkdir(plan.projection, { mode: 0o700 });
+			const projection = await directoryIdentity(plan.projection);
+			await materialize(plan.projection);
+			await assertPrivateDirectory(plan.projection);
+			if (await directoryIdentity(plan.projection) !== projection) throw new Error("candidate projection identity changed during preparation");
+			await verifyCandidateProjection(plan);
+			await this.save({ candidateBinding: { digest: plan.digest, projection } });
+			return plan.projection;
+		});
+	}
+
+	/** Publish or recover this lease's one private result using only its durable seal after sealing. */
+	async publishCandidate(input: CandidateInput): Promise<CandidateReceipt> {
+		return await this.withOwner(async () => {
+			const { id, phase, candidateBinding: binding } = this.recordValue;
+			if (!binding || !["fenced", "importing", "imported", "complete"].includes(phase)) {
+				throw new Error(`cannot publish candidate in lease phase ${phase}`);
+			}
+			const plan = await candidatePlan(this.root, id, input);
+			if (binding.digest !== plan.digest) throw new Error("candidate import binding differs from the prepared lease");
+
+			let sealed = await readCandidateSeal(plan, binding).catch((error: unknown) => this.blockCandidate(error));
+			let tree: string;
+			if (!sealed) {
+				if (phase !== "fenced") return await this.blockCandidate(new Error("retained candidate seal is missing"));
+				// Repeat native revocation against the exact gate/cgroup before any rescan.
+				try { await this.revokeCandidate(); }
+				catch (error) { return await this.blockCandidate(error); }
+				const staged = await stageCandidateSeal(plan, binding);
+				sealed = staged;
+				tree = staged.tree;
+			} else {
+				tree = await buildCandidateTree(plan, sealed.manifest).catch((error: unknown) => this.blockCandidate(error));
+			}
+			const receipt: CandidateReceipt = { ref: plan.ref, tree, sealDigest: sealed.sealDigest };
+			let intent = this.recordValue.candidateIntent;
+			if (!intent) {
+				if (phase !== "fenced") return await this.blockCandidate(new Error("candidate import intent is missing"));
+				intent = { ...receipt, expectedOld: null, attempted: false };
+				await this.advance("importing", { candidateIntent: intent });
+			}
+			if (intent.ref !== receipt.ref || intent.tree !== receipt.tree || intent.sealDigest !== receipt.sealDigest) {
+				return await this.blockCandidate(new Error("candidate import intent conflicts with the retained result"));
+			}
+			const observe = () => readCandidateRef(plan).catch((error: unknown) => this.blockCandidate(error));
+			const observed = await observe();
+			if (!intent.attempted) {
+				if (observed !== undefined) return await this.blockCandidate(new Error("candidate ref already exists before the create attempt"));
+				await this.save({ candidateIntent: { ...intent, attempted: true } });
+				await createCandidateRef(plan, tree);
+			}
+			if ((intent.attempted ? observed : await observe()) !== tree) {
+				return await this.blockCandidate(new Error("candidate ref is missing or conflicting after the create attempt"));
+			}
+			await syncCandidateRef(plan);
+			if (this.recordValue.manifestDigest !== undefined && this.recordValue.manifestDigest !== sealed.manifest.digest) {
+				return await this.blockCandidate(new Error("candidate receipt conflicts with the retained manifest"));
+			}
+			if (this.recordValue.phase === "importing") {
+				await this.advance("imported", { manifestDigest: sealed.manifest.digest, resultDigest: receipt.sealDigest });
+			}
+			if (this.recordValue.phase === "imported") await this.advance("complete");
+			return Object.freeze(receipt);
+		});
+	}
+
+	private async revokeCandidate(): Promise<void> {
+		if (!this.cgroups.revokeAndFence) throw new Error("candidate lease requires the native revocation gate");
+		await this.cgroups.revokeAndFence(this.recordValue.cgroupPath);
+		if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("candidate cgroup is populated after revocation");
+	}
+
+	private async blockCandidate(error: unknown): Promise<never> {
+		await this.markRecovery(`candidate recovery required: ${(error as Error).message}`);
+		throw error;
 	}
 
 	async fence(maxWaitMs = 5_000): Promise<void> {
+		await this.withOwner(() => this.fenceOwned(maxWaitMs));
+	}
+
+	private async fenceOwned(maxWaitMs: number): Promise<void> {
 		if (!Number.isSafeInteger(maxWaitMs) || maxWaitMs < 0) throw new Error("invalid fence timeout");
 		if (this.recordValue.phase !== "launching" && this.recordValue.phase !== "attached" && this.recordValue.phase !== "fencing") throw new Error(`cannot fence lease in ${this.recordValue.phase}`);
 		// A persisted kill intent is not a kill receipt. Repeating cgroup.kill on
 		// the same child is safe and required after an interrupted fence.
 		if (this.recordValue.phase !== "fencing") await this.advance("fencing");
 		try {
-			await this.cgroups.kill(this.recordValue.cgroupPath);
+			if (this.recordValue.candidateBinding) await this.revokeCandidate();
+			else await this.cgroups.kill(this.recordValue.cgroupPath);
 			const deadline = Date.now() + maxWaitMs;
 			while (await this.cgroups.populated(this.recordValue.cgroupPath)) {
 				if (Date.now() >= deadline) throw new Error("cgroup remained populated after cgroup.kill");
 				await new Promise((r) => setTimeout(r, 20));
 			}
 		} catch (error) {
-			await this.markRecoveryRequired(`fence failed: ${(error as Error).message}`);
+			await this.markRecovery(`fence failed: ${(error as Error).message}`);
 			throw error;
 		}
 		await this.advance("fenced");
 	}
 
 	async beginImport(): Promise<void> {
-		this.requirePhase("fenced");
-		await this.requireCurrentFence();
-		await this.advance("importing");
+		await this.withOwner(async () => {
+			this.requirePhase("fenced");
+			this.requireLegacyImport();
+			await this.requireCurrentFence();
+			await this.advance("importing");
+		});
 	}
+
 	async recordImported(manifestDigest: string, resultDigest: string): Promise<void> {
-		this.requirePhase("importing");
-		if (!/^[a-f0-9]{64}$/.test(manifestDigest) || !/^[a-f0-9]{64}$/.test(resultDigest)) throw new Error("invalid import receipt digest");
-		await this.advance("imported", { manifestDigest, resultDigest });
+		await this.withOwner(async () => {
+			this.requirePhase("importing");
+			this.requireLegacyImport();
+			if (!isDigest(manifestDigest) || !isDigest(resultDigest)) throw new Error("invalid import receipt digest");
+			await this.advance("imported", { manifestDigest, resultDigest });
+		});
 	}
-	async complete(): Promise<void> { await this.advance("complete"); }
+
+	async complete(): Promise<void> {
+		await this.withOwner(async () => {
+			this.requireLegacyImport();
+			await this.advance("complete");
+		});
+	}
 
 	async reconcile(): Promise<Readonly<LeaseRecord>> {
-		const phase = this.recordValue.phase;
-		if (phase === "intent" || phase === "cgroup-created") {
-			const exists = await lstat(this.recordValue.cgroupPath).then(() => true, (e: NodeJS.ErrnoException) => e.code === "ENOENT" ? false : Promise.reject(e));
-			if (!exists) await this.advance("not-launched");
-			else await this.markRecoveryRequired("cgroup exists without a trusted launch acknowledgement");
-		} else if (phase === "launching" || phase === "attached" || phase === "fencing") {
-			await this.fence();
-		} else if (phase === "fenced") {
-			await this.requireCurrentFence();
-		} else if (phase === "importing") {
-			await this.markRecoveryRequired("import receipt missing after import intent; reconcile only from the same sealed bytes");
-		} else if (phase === "imported") {
-			await this.complete();
-		}
-		return this.record;
+		return await this.withOwner(async () => {
+			const phase = this.recordValue.phase;
+			if (phase === "intent" || phase === "cgroup-created") {
+				const exists = await lstat(this.recordValue.cgroupPath).then(() => true, (e: NodeJS.ErrnoException) => e.code === "ENOENT" ? false : Promise.reject(e));
+				if (!exists) await this.advance("not-launched");
+				else await this.markRecovery("cgroup exists without a trusted launch acknowledgement");
+			} else if (phase === "launching" || phase === "attached" || phase === "fencing") {
+				await this.fenceOwned(5_000);
+			} else if (phase === "fenced") {
+				await this.requireCurrentFence();
+			} else if (!this.recordValue.candidateBinding) {
+				if (phase === "importing") await this.markRecovery("import receipt missing after import intent; reconcile only from the same sealed bytes");
+				else if (phase === "imported") await this.advance("complete");
+			}
+			return this.record;
+		});
 	}
 
-	async markRecoveryRequired(reason: string): Promise<void> {
+	async markRecoveryRequired(reason: string): Promise<void> { await this.withOwner(() => this.markRecovery(reason)); }
+
+	private async markRecovery(reason: string): Promise<void> {
 		if (TERMINAL.has(this.recordValue.phase)) return;
 		await this.advance("recovery-required", { recoveryReason: reason.slice(0, 512) });
 	}
 
 	async removeFencedCgroup(): Promise<void> {
-		if (this.recordValue.phase !== "complete" && this.recordValue.phase !== "not-launched") throw new Error("cannot remove cgroup before terminal lifecycle state");
-		if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("cannot remove populated lease cgroup");
-		await this.cgroups.remove(this.recordValue.cgroupPath);
+		await this.withOwner(async () => {
+			if (this.recordValue.phase !== "complete" && this.recordValue.phase !== "not-launched") throw new Error("cannot remove cgroup before terminal lifecycle state");
+			if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("cannot remove populated lease cgroup");
+			await this.cgroups.remove(this.recordValue.cgroupPath);
+		});
+	}
+
+	private requireLegacyImport(): void {
+		if (this.recordValue.candidateBinding) throw new Error("candidate leases require sealed candidate publication");
+	}
+
+	private async withOwner<T>(run: () => Promise<T>): Promise<T> {
+		const id = this.recordValue.id;
+		return await withLeaseOwner(id, async () => {
+			await assertPrivateDirectory(this.root);
+			this.recordValue = await loadRecord(this.root, id);
+			return await run();
+		});
 	}
 
 	private async requireCurrentFence(): Promise<void> {
 		try {
 			if (await this.cgroups.populated(this.recordValue.cgroupPath)) throw new Error("lease cgroup is populated after recorded fence");
 		} catch (error) {
-			await this.markRecoveryRequired(`fence observation failed: ${(error as Error).message}`);
+			await this.markRecovery(`fence observation failed: ${(error as Error).message}`);
 			throw error;
 		}
 	}
@@ -151,7 +287,11 @@ export class LeaseLifecycle {
 	private requirePhase(phase: LeasePhase): void { if (this.recordValue.phase !== phase) throw new Error(`lease phase is ${this.recordValue.phase}, expected ${phase}`); }
 	private async advance(phase: LeasePhase, extra: Partial<LeaseRecord> = {}): Promise<void> {
 		if (!NEXT[this.recordValue.phase].includes(phase)) throw new Error(`invalid lease transition ${this.recordValue.phase} -> ${phase}`);
-		const next = { ...this.recordValue, ...extra, phase, sequence: this.recordValue.sequence + 1 };
+		await this.save({ ...extra, phase });
+	}
+
+	private async save(extra: Partial<LeaseRecord>): Promise<void> {
+		const next = { ...this.recordValue, ...extra, sequence: this.recordValue.sequence + 1 };
 		await persist(join(this.root, `${next.id}.json`), next);
 		this.recordValue = next;
 	}
@@ -190,25 +330,52 @@ export function delegatedCgroupParent(): string {
 	return root;
 }
 
-async function persist(path: string, value: LeaseRecord): Promise<void> {
-	await ensurePrivateDirectory(dirname(path));
-	const lockPath = `${path}.lock`;
-	let lock;
-	try { lock = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600); }
-	catch { throw new Error("lease journal is locked or already being recovered"); }
-	try {
-		const temp = `${path}.tmp.${process.pid}.${randomUUID()}`;
-		const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-		try { await handle.writeFile(`${JSON.stringify(value)}\n`); await handle.sync(); } finally { await handle.close(); }
-		await rename(temp, path);
-		const directory = await open(dirname(path), constants.O_RDONLY);
-		try { await directory.sync(); } finally { await directory.close(); }
-	} finally { await lock.close(); await rm(lockPath, { force: true }); }
+// Host coordinators share a Linux network namespace. An abstract socket is a
+// kernel-released lock with no stale pathname or PID-based reclamation race.
+const localOwners = new Set<string>();
+async function withLeaseOwner<T>(id: string, run: () => Promise<T>): Promise<T> {
+	if (process.platform !== "linux") {
+		// In-process lifecycle fakes remain usable on non-Linux hosts. S4 requires Linux.
+		if (localOwners.has(id)) throw new Error("lease owner is busy");
+		localOwners.add(id);
+		try { return await run(); } finally { localOwners.delete(id); }
+	}
+	const server = createServer((socket) => socket.destroy());
+	await new Promise<void>((ready, refuse) => {
+		server.once("error", refuse);
+		server.listen({ path: `\0llm-toolkit-lease-${id}`, exclusive: true }, ready);
+	}).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "EADDRINUSE") throw new Error("lease owner is busy");
+		throw error;
+	});
+	try { return await run(); }
+	finally { await new Promise<void>((done) => server.close(() => done())); }
 }
+
+async function persist(path: string, value: LeaseRecord): Promise<void> {
+	const temp = `${path}.tmp.${process.pid}.${randomUUID()}`;
+	const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+	try {
+		try { await handle.writeFile(`${JSON.stringify(value)}
+`); await handle.sync(); } finally { await handle.close(); }
+		await fs.rename(temp, path);
+		if (process.platform === "linux") await syncCandidateDirectory(dirname(path));
+	} finally { await rm(temp, { force: true }); }
+}
+
+async function loadRecord(root: string, id: string): Promise<LeaseRecord> {
+	return decodeRecord(JSON.parse(await readFile(join(root, `${id}.json`), "utf8")), id);
+}
+
 async function ensurePrivateDirectory(path: string): Promise<void> {
 	await mkdir(path, { recursive: true, mode: 0o700 });
+	await assertPrivateDirectory(path);
+}
+async function assertPrivateDirectory(path: string): Promise<void> {
 	const info = await lstat(path);
-	if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077) !== 0) throw new Error("lease journal root must be a private real directory");
+	if (!info.isDirectory() || (info.mode & 0o077) !== 0 || (process.getuid && info.uid !== process.getuid())) {
+		throw new Error("lease journal root must be a private real directory");
+	}
 }
 async function accessWritable(path: string): Promise<void> { const info = await stat(path); if (!info.isFile()) throw new Error(`missing cgroup control ${path}`); }
 function requireCgroupLine(): string {
@@ -224,13 +391,28 @@ function decodeRecord(value: unknown, id: string): LeaseRecord {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("lease journal record is malformed");
 	const row = value as Record<string, unknown>;
 	if (row.version !== 1 || row.id !== id || !UUID_V4.test(id) || typeof row.phase !== "string" || !Object.hasOwn(NEXT, row.phase) || !isRole(row.role) || !isCanonicalAbsolutePath(row.cgroupPath) || basename(row.cgroupPath) !== `kit-${id}` || !Number.isSafeInteger(row.sequence) || (row.sequence as number) < 0 || !Number.isSafeInteger(row.createdAt) || (row.createdAt as number) < 0) throw new Error("lease journal identity or schema mismatch");
-	const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-	if ((row.manifestDigest !== undefined && !digest(row.manifestDigest)) || (row.resultDigest !== undefined && !digest(row.resultDigest)) ||
+	if ((row.manifestDigest !== undefined && !isDigest(row.manifestDigest)) || (row.resultDigest !== undefined && !isDigest(row.resultDigest)) ||
 		((row.manifestDigest === undefined) !== (row.resultDigest === undefined)) ||
-		(row.phase === "imported" && (!digest(row.manifestDigest) || !digest(row.resultDigest))) ||
+		(row.phase === "imported" && (!isDigest(row.manifestDigest) || !isDigest(row.resultDigest))) ||
 		(row.recoveryReason !== undefined && (typeof row.recoveryReason !== "string" || row.recoveryReason.length > 512))) throw new Error("lease journal receipt or recovery schema mismatch");
+	const binding = row.candidateBinding as CandidateBinding | undefined;
+	const intent = row.candidateIntent as CandidateIntent | undefined;
+	if (binding !== undefined && (!binding || row.role !== "implementer" || !isDigest(binding.digest) ||
+		typeof binding.projection !== "string" || !/^\d+:\d+$/.test(binding.projection))) {
+		throw new Error("lease journal candidate binding is malformed");
+	}
+	const importPhase = row.phase === "importing" || row.phase === "imported" || row.phase === "complete";
+	if ((binding && importPhase && !intent) || (intent !== undefined && (!intent || !binding ||
+		(!importPhase && row.phase !== "recovery-required") || intent.expectedOld !== null ||
+		typeof intent.ref !== "string" || !intent.ref.endsWith(`/leases/${id}/candidate`) ||
+		typeof intent.attempted !== "boolean" || typeof intent.tree !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(intent.tree) ||
+		!isDigest(intent.sealDigest) || ((row.phase === "imported" || row.phase === "complete") &&
+		(!intent.attempted || !isDigest(row.manifestDigest) || row.resultDigest !== intent.sealDigest))))) {
+		throw new Error("lease journal candidate intent or receipt is malformed");
+	}
 	return row as unknown as LeaseRecord;
 }
+function isDigest(value: unknown): value is string { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value); }
 function isCanonicalAbsolutePath(value: unknown): value is string {
 	return typeof value === "string" && isAbsolute(value) && !value.includes("\0") && resolve(value) === value;
 }

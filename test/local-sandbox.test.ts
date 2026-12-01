@@ -1,13 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import archiveFs from "node:fs";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { chmod, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, symlink, truncate, writeFile, rm, utimes } from "node:fs/promises";
 import stagingFs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { LeaseLifecycle, type CgroupOps } from "../src/sandbox/lease-lifecycle.ts";
+import { LeaseLifecycle, type CgroupOps, type LeaseRecord } from "../src/sandbox/lease-lifecycle.ts";
 import { prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
 import { createTaskControls } from "../src/engine/controls.ts";
 import { createGuestStdioStream, parseGuestHelperArgs } from "../src/sandbox/guest-helper-main.ts";
@@ -451,6 +452,278 @@ describe("durable lease lifecycle", () => {
 			expect(reopened.record.phase).toBe("complete");
 			expect(f.seen.filter((item) => item.startsWith("attach:")).length).toBe(1);
 		} finally { await f.cleanup(); }
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("durable private candidate import", () => {
+	async function fixture(run: (f: Awaited<ReturnType<typeof setup>>) => Promise<void>, objectFormat = "sha1", reftable = false) {
+		const root = await mkdtemp(join(tmpdir(), "kit-s4-candidate-"));
+		try { await run(await setup(root, objectFormat, reftable)); }
+		finally { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); }
+	}
+
+	async function setup(root: string, objectFormat: string, reftable: boolean) {
+		const repo = join(root, "repo");
+		const state = join(root, "host");
+		await mkdir(repo);
+		function git(...args: string[]) {
+			const result = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+			if (result.status !== 0) throw new Error(result.stderr);
+			return result.stdout.trim();
+		}
+		git("init", "--quiet", `--object-format=${objectFormat}`, ...(reftable ? ["--ref-format=reftable"] : []));
+		await mkdir(join(repo, "src"));
+		await writeFile(join(repo, ".gitignore"), "*.log\n");
+		await writeFile(join(repo, "src", "keep"), "old");
+		await writeFile(join(repo, "src", "drop"), "remove me");
+		await writeFile(join(repo, "src", "swap"), "replace this file with a directory");
+		await writeFile(join(repo, "src", "tool"), "unchanged bytes, new mode");
+		await writeFile(join(repo, "hidden"), "never exposed");
+		git("add", "--", ".");
+		const baseTree = git("write-tree");
+		const fence = vi.fn(async () => {});
+		const populated = vi.fn(async () => false);
+		const attach = vi.fn(async () => {});
+		const cgroups = {
+			create: async () => {}, writePid: attach, kill: async () => {},
+			populated, remove: async () => {}, revokeAndFence: fence,
+		};
+		const lease = await LeaseLifecycle.create(state, "implementer", "/delegated", cgroups);
+		const input = {
+			planRevision: leaseId, taskId: "test-s4", baseTree, scopeBaseTree: baseTree,
+			controls: { root: repo, targetPaths: ["src/"], deniedPaths: ["hidden"] }, scratch: ["scratch"],
+		};
+		const materialize = async (path: string) => {
+			await cp(join(repo, "src"), join(path, "src"), { recursive: true });
+			await copyFile(join(repo, ".gitignore"), join(path, ".gitignore"));
+			await mkdir(join(path, "scratch"));
+		};
+		const projection = await lease.prepareCandidate(input, materialize);
+		const journal = join(state, `${lease.record.id}.json`);
+		const seal = join(state, `${lease.record.id}.seal`);
+		const ref = `refs/kit/${leaseId}/tasks/test-s4/leases/${lease.record.id}/candidate`;
+		const reopen = () => LeaseLifecycle.reopen(state, lease.record.id, cgroups);
+		const start = async () => { await lease.createCgroup(); await lease.beginLaunch(); };
+		const fenceLease = async () => { await start(); await lease.fence(); };
+		const refs = () => git("for-each-ref", "--format=%(objectname)", ref);
+		return { repo, state, lease, input, projection, journal, seal, ref, git, fence, populated, attach, cgroups, materialize, reopen, start, fenceLease, refs };
+	}
+
+	function interruptJournal(path: string, when: (next: LeaseRecord) => boolean, afterRename = false) {
+		const renameFile = stagingFs.rename;
+		return vi.spyOn(stagingFs, "rename").mockImplementation(async (from, to) => {
+			if (to === path && when(JSON.parse(await readFile(from, "utf8")))) {
+				if (afterRename) await renameFile(from, to);
+				throw new Error("interrupted journal write");
+			}
+			await renameFile(from, to);
+		});
+	}
+
+	it.each(["sha1", "sha256"])("publishes the whole %s delta and preserves hidden inputs, checkout and index", async (format) => {
+		await fixture(async (f) => {
+			const indexBefore = await readFile(join(f.repo, ".git", "index"));
+			await writeFile(join(f.projection, "src", "keep"), Buffer.from([0, 255, 1]));
+			await chmod(join(f.projection, "src", "tool"), 0o700);
+			await rm(join(f.projection, "src", "drop"));
+			await rm(join(f.projection, "src", "swap"));
+			await mkdir(join(f.projection, "src", "swap"));
+			await writeFile(join(f.projection, "src", "swap", "child"), "new child");
+			await symlink("/nonexistent", join(f.projection, "scratch", "scratch-symlink"));
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/phase/);
+			await f.fenceLease();
+			const receipt = await f.lease.publishCandidate(f.input);
+			expect(f.fence).toHaveBeenCalledTimes(2);
+			expect(f.refs()).toBe(receipt.tree);
+			expect(f.git("show", `${receipt.tree}:hidden`)).toBe("never exposed");
+			expect(f.git("show", `${receipt.tree}:src/swap/child`)).toBe("new child");
+			expect(f.git("ls-tree", "-r", receipt.tree)).toMatch(/100755 blob [a-f0-9]+	src\/tool/);
+			expect(f.git("ls-tree", "-r", receipt.tree)).not.toMatch(/src\/drop|scratch/);
+			expect(await readFile(join(f.repo, "src", "keep"), "utf8")).toBe("old");
+			expect(await readFile(join(f.repo, ".git", "index"))).toEqual(indexBefore);
+			expect((await f.reopen()).record.phase).toBe("complete");
+			await rm(f.projection, { recursive: true });
+			expect(await (await f.reopen()).publishCandidate(f.input)).toEqual(receipt);
+			expect(f.fence).toHaveBeenCalledTimes(2);
+		}, format);
+	});
+
+	it.each(["ignored", "protected", "outside", "mode", "replaced-root", "scratch-symlink"])("keeps the result absent on %s refusal", async (violation) => {
+		await fixture(async (f) => {
+			const input = f.input;
+			if (violation === "ignored") await writeFile(join(f.projection, "src", "new.log"), "ignored");
+			if (violation === "protected") await rm(join(f.projection, ".gitignore"));
+			if (violation === "outside") await writeFile(join(f.projection, "escape"), "outside target");
+			if (violation === "scratch-symlink") {
+				await rm(join(f.projection, "scratch"), { recursive: true });
+				await symlink("src", join(f.projection, "scratch"));
+			}
+			if (violation === "mode") await chmod(join(f.projection, "src", "keep"), 0o4600);
+			if (violation === "replaced-root") {
+				await rename(f.projection, `${f.projection}-original`);
+				await mkdir(f.projection, { mode: 0o700 });
+			}
+			await f.fenceLease();
+			await expect(f.lease.publishCandidate(input)).rejects.toThrow(/ignored output|read-only|outside targetPaths|unsupported projection file mode|projection identity changed|scratch is not a directory/);
+			expect(f.refs()).toBe("");
+			expect((await f.reopen()).record.candidateIntent).toBeUndefined();
+		});
+	});
+
+	it("rejects tracked scratch masking and an incomplete host projection before launch", async () => {
+		await fixture(async (f) => {
+			const masked = await LeaseLifecycle.create(f.state, "implementer", "/delegated", f.cgroups);
+			await expect(masked.prepareCandidate({ ...f.input, scratch: ["HIDDEN/child"] }, f.materialize))
+				.rejects.toThrow(/scratch masks a tracked path/);
+			const incomplete = await LeaseLifecycle.create(f.state, "implementer", "/delegated", f.cgroups);
+			await expect(incomplete.prepareCandidate(f.input, async (path) => {
+				await f.materialize(path);
+				await rm(join(path, "src", "keep"));
+			})).rejects.toThrow(/differs from its immutable base/);
+			expect(f.git("for-each-ref", "refs/kit")).toBe("");
+		});
+	});
+
+	const gitRefFormat = spawnSync("git", ["rev-parse", "--show-ref-format"], { encoding: "utf8" }).stdout?.trim();
+	it.skipIf(gitRefFormat !== "files" && gitRefFormat !== "reftable")("publishes and recovers a reftable ref", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			const receipt = await f.lease.publishCandidate(f.input);
+			expect(f.refs()).toBe(receipt.tree);
+			expect(await (await f.reopen()).publishCandidate(f.input)).toEqual(receipt);
+		}, "sha1", true);
+	});
+
+	it("recovers a pre-seal owner death across Linux processes", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			const lifecycle = new URL("../src/sandbox/lease-lifecycle.ts", import.meta.url).href;
+			const script = `
+				import { LeaseLifecycle } from ${JSON.stringify(lifecycle)};
+				const [state, id, input] = process.argv.slice(1);
+				const lease = await LeaseLifecycle.reopen(state, id, {
+					revokeAndFence: async () => {
+						process.stdout.write("lock held");
+						await new Promise(() => {});
+					},
+				});
+				await lease.publishCandidate(JSON.parse(input));
+			`;
+			const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, f.state, f.lease.record.id, JSON.stringify(f.input)], {
+				cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["ignore", "pipe", "pipe"],
+			});
+			const exited = once(child, "close");
+			try {
+				const ready = await Promise.race([
+					once(child.stdout!, "data").then(([chunk]) => String(chunk)),
+					exited.then(() => "process exited before holding the lock"),
+				]);
+				expect(ready).toBe("lock held");
+				await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/owner is busy/);
+			} finally {
+				child.kill("SIGKILL");
+				await exited;
+			}
+			expect(f.refs()).toBe("");
+			expect((await f.reopen()).record.phase).toBe("fenced");
+			const receipt = await (await f.reopen()).publishCandidate(f.input);
+			expect(receipt.tree).toBe(f.input.baseTree);
+		});
+	});
+
+	it("holds writer exclusion across the fresh native fence and scan", async () => {
+		await fixture(async (f) => {
+			await f.start();
+			const stale = await f.reopen();
+			await expect(stale.attach(42)).rejects.toThrow(/native placement gate/);
+			await f.lease.fence();
+			let enter!: () => void;
+			const entered = new Promise<void>((ready) => { enter = ready; });
+			let release!: () => void;
+			const paused = new Promise<void>((ready) => { release = ready; });
+			f.fence.mockImplementationOnce(async () => { enter(); await paused; });
+			const publication = f.lease.publishCandidate(f.input);
+			try {
+				await entered;
+				await expect(stale.publishCandidate(f.input)).rejects.toThrow(/owner is busy/);
+				await expect(stale.attach(42)).rejects.toThrow(/owner is busy/);
+				await expect(stale.prepareCandidate(f.input, async () => {})).rejects.toThrow(/owner is busy/);
+			} finally { release(); await publication; }
+			await expect(stale.attach(42)).rejects.toThrow(/phase is complete/);
+			expect(f.attach).not.toHaveBeenCalled();
+		});
+	});
+
+	it("rechecks native revocation before a rescan after reopen", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			f.populated.mockResolvedValue(true);
+			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/populated after revocation/);
+			expect(f.refs()).toBe("");
+			expect((await f.reopen()).record.phase).toBe("recovery-required");
+		});
+	});
+
+	it.each(["before-intent", "before-attempt", "before-receipt", "after-receipt", "before-complete"])(
+		"reopens the same sealed bytes across an interruption %s", async (point) => {
+			await fixture(async (f) => {
+				await writeFile(join(f.projection, "src", "keep"), "sealed value");
+				await f.fenceLease();
+				const spy = interruptJournal(f.journal, (next) => {
+					if (point === "before-intent") return next.phase === "importing" && !next.candidateIntent?.attempted;
+					if (point === "before-attempt") return next.phase === "importing" && next.candidateIntent?.attempted === true;
+					if (point === "before-complete") return next.phase === "complete";
+					return next.phase === "imported";
+				}, point === "after-receipt");
+				await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
+				spy.mockRestore();
+				expect(Boolean(f.refs())).toBe(["before-receipt", "after-receipt", "before-complete"].includes(point));
+				const prior = f.refs();
+				await writeFile(join(f.projection, "src", "keep"), "post-seal change");
+				const reopened = await f.reopen();
+				await expect(reopened.publishCandidate({ ...f.input, taskId: "redirect" })).rejects.toThrow(/binding/);
+				const receipt = await reopened.publishCandidate(f.input);
+				expect(f.git("show", `${receipt.tree}:src/keep`)).toBe("sealed value");
+				if (prior) expect(receipt.tree).toBe(prior);
+				expect(f.fence).toHaveBeenCalledTimes(2);
+			});
+		},
+	);
+
+	it.each(["missing", "conflict", "tampered", "symbolic"])("blocks uncertain or conflicting recovery: %s", async (kind) => {
+		await fixture(async (f) => {
+			await writeFile(join(f.projection, "src", "keep"), "sealed value");
+			await f.fenceLease();
+			const spy = interruptJournal(f.journal, (next) => kind === "missing"
+				? next.phase === "importing" && next.candidateIntent?.attempted === true
+				: next.phase === "imported", kind === "missing");
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/interrupted journal write/);
+			spy.mockRestore();
+			if (kind === "conflict") f.git("update-ref", f.ref, f.input.baseTree);
+			if (kind === "symbolic") {
+				f.git("update-ref", "refs/kit/other", f.refs());
+				f.git("symbolic-ref", f.ref, "refs/kit/other");
+			}
+			if (kind === "tampered") {
+				const file = join(f.seal, "files", "src", "keep");
+				await chmod(file, 0o600);
+				await writeFile(file, "changed retained content");
+			}
+			const prior = f.refs();
+			await expect((await f.reopen()).publishCandidate(f.input)).rejects.toThrow(/missing or conflicting|seal digest|symbolic ref/);
+			expect((await f.reopen()).record.phase).toBe("recovery-required");
+			expect(f.refs()).toBe(prior);
+		});
+	});
+
+	it("refuses a pre-existing identical tree without acknowledging a publication", async () => {
+		await fixture(async (f) => {
+			await f.fenceLease();
+			f.git("update-ref", f.ref, f.input.baseTree);
+			await expect(f.lease.publishCandidate(f.input)).rejects.toThrow(/already exists before/);
+			expect(f.refs()).toBe(f.input.baseTree);
+			expect((await f.reopen()).record.candidateIntent?.attempted).toBe(false);
+		});
 	});
 });
 

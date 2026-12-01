@@ -33,7 +33,7 @@ export interface ManifestLimits {
 }
 
 /** Snapshot the entire private projection. The caller must exclude all writers before scanning. */
-export async function scanProjectionManifest(root: string, leaseId: string, limits: ManifestLimits = {}): Promise<SealedManifest> {
+export async function scanProjectionManifest(root: string, leaseId: string, limits: ManifestLimits = {}, scratch: ReadonlySet<string> = new Set()): Promise<SealedManifest> {
 	if (!UUID_V4.test(leaseId)) throw new Error("sealed manifest identity mismatch");
 	let remainingEntries = boundedLimit(limits.maxEntries, MANIFEST_MAX_ENTRIES);
 	const maxFileBytes = boundedLimit(limits.maxFileBytes, MANIFEST_MAX_FILE_BYTES);
@@ -52,6 +52,10 @@ export async function scanProjectionManifest(root: string, leaseId: string, limi
 			const lower = name.toLowerCase();
 			if (names.has(lower)) throw new Error("sealed manifest contains case-colliding paths");
 			names.add(lower);
+			if (scratch.has(path)) {
+				if (kind !== "directory") throw new Error(`projection scratch is not a directory: ${path}`);
+				continue;
+			}
 			if (kind === "directory") {
 				children.push(name);
 				continue;
@@ -59,6 +63,7 @@ export async function scanProjectionManifest(root: string, leaseId: string, limi
 			if (kind !== "file") throw new Error(`projection entry is not a regular file or directory: ${path}`);
 			const file = requireProjectionRead(await directory.openFile(name));
 			try {
+				if (file.mode & 0o7000) throw new Error(`unsupported projection file mode: ${path}`);
 				if (file.size > maxFileBytes) throw new Error("sealed manifest file size limit exceeded");
 				if (file.size > remainingBytes) throw new Error("sealed manifest total size limit exceeded");
 				const bytes = requireProjectionRead(await file.readBytes({
@@ -115,7 +120,7 @@ function requireProjectionRead<T>(result: SafeReadResult<T>): T {
 	throw new Error(result.kind === "refused" ? result.message : `projection path is missing: ${result.path}`);
 }
 
-function assertManifestPath(path: string): string[] {
+export function assertManifestPath(path: string): string[] {
 	if (!SAFE_PATH.test(path) || path.endsWith("/")) throw new Error("sealed manifest contains an unsafe path");
 	validateProjectPath(path);
 	const parts = path.split("/");

@@ -107,7 +107,7 @@ platforms/adapters remain unavailable. No live-model, live-PR, savings, latency 
 containment claim may be inferred from mocks. Real backend measurements must be
 explicitly labeled with host, pin and method, never generalized benchmarks.
 
-### Active packet — M1-P03: S2 native verification passed; certification still blocked
+### Active packet — M1-P03: S4 host result pipeline implemented, certification still blocked
 
 P03 has a bounded helper ABI/stdio adapter, an optional trusted launcher
 selection, and a standalone native launcher verified on the development host.
@@ -153,6 +153,8 @@ preparation, bounded ustar intake, offline composer and native installer.
 D1 first-phase verification produced two matching private inventories.
 Final release evidence, live installation, enrollment and offline fixture
 verification remain in S3. [S3 acceptance evidence](evidence/M1-P03.md#s3-offline-bundle-tooling-acceptance)
-S4 owns full scan, seal and private-ref recovery. S5 wires the production adapter
-and runs the full Bubblewrap/guest conformance lane. Each remains bounded by M1.md
-P03. Packet closure still requires real conformance and reviewer acceptance.
+S4 now binds the prepared projection, serializes host ownership, durably seals
+the fenced file set and recovers create-only publication of the lease's private
+candidate ref. [S4 evidence](evidence/M1-P03.md#s4-sealed-candidate-import)
+S5 wires the production adapter and runs the Bubblewrap/guest conformance lane.
+Packet closure requires real conformance and reviewer acceptance.
