@@ -62,7 +62,7 @@ export async function conformanceFixture(path: string | undefined) {
 				leaseId, role, timeoutMs, state,
 				candidate: {
 					planRevision: randomUUID(), taskId: "local-conformance", baseTree, scopeBaseTree: baseTree,
-					controls: { root: projectRoot, targetPaths: ["src/"] }, scratch: ["dist"],
+				controls: { root: projectRoot, targetPaths: ["src/"], prdPath: "src/absent-prd.md" }, scratch: ["dist"],
 				},
 				checkpointBackend: (binding) => writeCheckpoint(state, "engine-checkpoint.json", binding),
 			};

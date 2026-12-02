@@ -11,7 +11,7 @@ import { createInterface } from "node:readline";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { decodeNativeStatus, LeaseLifecycle, type CgroupOps, type LeaseRecord } from "../src/sandbox/lease-lifecycle.ts";
 import { parseLocalBundleManifest, verifyLocalFixture, prepareLocalBundle, prepareLocalBundleArchive, scanProjectionManifest, sealedManifestDigest, validateSealedManifest, validateManifestDelta, validateLocalBundle } from "../src/sandbox/manifest.ts";
-import { runLocalLease } from "../src/sandbox/local.ts";
+import { localControlMounts, runLocalLease } from "../src/sandbox/local.ts";
 import { inspectCheckpointedWorkspace, resumeTask } from "../src/engine/workspace.ts";
 import { createTaskControls } from "../src/engine/controls.ts";
 import { createGuestStdioStream, parseGuestHelperArgs } from "../src/sandbox/guest-helper-main.ts";
@@ -21,6 +21,31 @@ import { gzipSync, zstdCompressSync } from "node:zlib";
 import { buildSync } from "esbuild";
 
 const leaseId = "b29e52e3-e584-4f14-917c-a1e07c92e754";
+
+describe("local control mounts", () => {
+	it("mounts whole protected trees readonly and keeps their ancestors pinned", () => {
+		const controls = createTaskControls({ root: "/fixture", targetPaths: [] });
+		expect(localControlMounts([
+			"evals/recipes/smoke.toml", ".github/workflows/ci.yml", ".github/README.md", "PROMPT.md", "src/main.ts",
+		], controls)).toEqual([
+			{ path: ".github", readonly: false },
+			{ path: ".github/workflows", readonly: true },
+			{ path: "PROMPT.md", readonly: true },
+			{ path: "evals", readonly: true },
+		]);
+	});
+
+	it("pins the existing ancestors of an absent literal control without mounting a placeholder", () => {
+		const controls = createTaskControls({
+			root: "/fixture", targetPaths: [], prdPath: "docs/specs/future.md", readOnlyPaths: ["notes/decisions/"],
+		});
+		expect(localControlMounts(["DOCS/specs/README.md", "notes/README.md", "src/main.ts"], controls)).toEqual([
+			{ path: "DOCS", readonly: false },
+			{ path: "DOCS/specs", readonly: false },
+			{ path: "notes", readonly: false },
+		]);
+	});
+});
 
 describe("standalone guest helper ABI", () => {
 	it("admits only the fixed protocol, host lease identity, role, and workspace flags", () => {
@@ -640,6 +665,29 @@ describe.skipIf(process.platform !== "linux")("durable private candidate import"
 			await expect(f.lease.publishCandidate(input)).rejects.toThrow(/ignored output|read-only|outside targetPaths|unsupported projection file mode|projection identity changed|scratch is not a directory/);
 			expect(f.refs()).toBe("");
 			expect((await f.reopen()).record.candidateIntent).toBeUndefined();
+		});
+	});
+
+	it.each(["src/reserved.md/child", "src/reserved-parent", "docs/prd.md"])("reserves absent control paths during import of %s", async (path) => {
+		await fixture(async (f) => {
+			const lease = await LeaseLifecycle.create(f.state, "implementer", "/delegated", f.cgroups);
+			const input = {
+				...f.input,
+				controls: {
+					...f.input.controls, targetPaths: [], prdPath: "src/reserved.md",
+					readOnlyPaths: ["src/reserved-parent/future.md"],
+				},
+			};
+			const projection = await lease.prepareCandidate(input, f.materialize);
+			const target = join(projection, path);
+			await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+			await writeFile(target, "new file");
+			await lease.createCgroup();
+			await lease.beginLaunch();
+			await lease.fence();
+			await expect(lease.publishCandidate(input)).rejects.toThrow(/read-only local control path/);
+			expect(lease.record.candidateIntent).toBeUndefined();
+			expect(f.git("for-each-ref", "--format=%(refname)", "refs/kit")).not.toMatch(/\/candidate$/m);
 		});
 	});
 

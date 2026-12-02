@@ -61,14 +61,21 @@ describe.skipIf(!real)("qualified Linux local backend", () => {
 		} finally { await new Promise<void>((done) => listener.close(() => done())); }
 	}, 120_000);
 
-	it("keeps a protected file readonly and publishes the fenced implementer result", async () => {
+	it("protects control trees and the absent PRD parent and publishes the fenced implementer result", async () => {
 		const input = await fixture.lease("implementer");
 		const result = await runLocalLease(input, async (env, signal) => {
 			const command = await env.exec(["/opt/kit/bin/node", "--input-type=module", "-e", `
 				import fs from "node:fs";
-				if (!fs.statSync("/work/PROMPT.md").isFile()) process.exit(1);
-				try { fs.writeFileSync("/work/PROMPT.md", "forbidden"); process.exit(2); }
-				catch (error) { if (error.code !== "EROFS") throw error; }
+				for (const file of ["/work/PROMPT.md", "/work/evals/nested/control.txt", "/work/.github/workflows/fixture.yml"]) {
+					if (!fs.statSync(file).isFile()) process.exit(1);
+				}
+				for (const file of ["/work/PROMPT.md", "/work/evals/nested/new.txt", "/work/.github/workflows/new.yml"]) {
+					try { fs.writeFileSync(file, "forbidden"); process.exit(2); }
+					catch (error) { if (error.code !== "EROFS") throw error; }
+				}
+				if (fs.existsSync("/work/src/absent-prd.md")) process.exit(3);
+				const mounts = fs.readFileSync("/proc/self/mountinfo", "utf8").split("\\n");
+				if (!mounts.some((line) => line.split(" ")[4] === "/work/src")) process.exit(4);
 				fs.writeFileSync("/work/src/canary.txt", "fenced output\\n");
 				fs.writeFileSync("/work/dist/ephemeral", "excluded");
 			`], undefined, withAbortSignal(signal, BACKGROUND_CONTEXT));
@@ -79,6 +86,7 @@ describe.skipIf(!real)("qualified Linux local backend", () => {
 		const entries = await readTreeEntries(input.targetRoot, result.receipt!.tree);
 		const canary = entries.find((entry) => entry.path === "src/canary.txt");
 		expect((await readBlob(input.targetRoot, canary!.oid)).toString()).toBe("fenced output\n");
+		expect(entries.some((entry) => entry.path === "src/absent-prd.md")).toBe(false);
 		expect(entries.some((entry) => entry.path.startsWith("dist/"))).toBe(false);
 		const journal = JSON.parse(await readFile(join(input.state, `${input.leaseId}.json`), "utf8"));
 		expect(await readFile(join(journal.cgroupPath, "cgroup.events"), "utf8")).toMatch(/^populated 0$/m);

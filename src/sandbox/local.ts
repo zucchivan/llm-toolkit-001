@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import fs, { lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { DEFAULT_CONFIG } from "../config.ts";
 import { assertAdmissiblePath, createTaskControls, isReadOnlyPath, shouldProjectPath, type TaskControls, type TaskControlsInput } from "../engine/controls.ts";
 import { assertGitOid, diffTrees, gitBytes, gitText, readBlob, readTreeEntries, resolveTree, runGit } from "../util/git-objects.ts";
 import { openSafeFile, requireSafeRead } from "../util/safe-read.ts";
@@ -150,7 +151,7 @@ export async function runLocalLease<T>(
 			await materialize(plan.projection);
 			await verifyCandidateProjection(plan);
 		}
-		const { argv, readonly } = localBubblewrapArgs(plan, base, runtime, role);
+		const { argv, readonly, pinned } = localBubblewrapArgs(plan, base, runtime, role);
 		const hostNamespaces = await Promise.all(LOCAL_NAMESPACE_NAMES.map((name) => readlink(`/proc/self/ns/${name}`)));
 		await checkpointBackend({ leaseId, workspaceBackend: "local" });
 		await lease.createCgroup();
@@ -159,7 +160,7 @@ export async function runLocalLease<T>(
 			const stream = createGuestStdioStream(input, output);
 			const env = new GuestEnv({
 				stream, leaseId, role, cwd: "/work",
-				validateHandshake: (proof) => validateLocalHandshake(proof, hostNamespaces, readonly, runtime),
+				validateHandshake: (proof) => validateLocalHandshake(proof, hostNamespaces, readonly, pinned, runtime),
 			});
 			await env.ready;
 			await observe?.("placed");
@@ -203,6 +204,11 @@ async function materializeLocalProjection(
 	plan: CandidatePlan, base: Awaited<ReturnType<typeof baseEntries>>, runtime: LocalRuntime, directory: string,
 ): Promise<void> {
 	if (base.projected.size > 100_000) throw new Error("local projection entry limit exceeded");
+	for (const path of plan.scratch) {
+		if (isLocalControl(path, plan.controls) || plan.controlParents.has(path)) {
+			throw new Error("local scratch overlaps a protected control path");
+		}
+	}
 	let total = 0;
 	for (const { path, oid, mode } of base.projected.values()) {
 		const bytes = await readBlob(plan.root, oid);
@@ -222,9 +228,38 @@ async function materializeLocalProjection(
 	}
 }
 
+/** Plan the control mounts from the exact files and directories in the projection. */
+export function localControlMounts(paths: Iterable<string>, controls: TaskControls): { path: string; readonly: boolean }[] {
+	const directories = new Map<string, string>();
+	const readonlyPaths = new Set<string>();
+	const pinnedParents = new Set<string>();
+	const parents = localControlParents(controls);
+	for (const path of paths) {
+		if (isLocalControl(path, controls) || parents.has(path.toLowerCase())) readonlyPaths.add(path);
+		for (let parent = dirname(path); parent !== "." && !directories.has(parent.toLowerCase()); parent = dirname(parent)) {
+			directories.set(parent.toLowerCase(), parent);
+		}
+	}
+	for (const path of directories.values()) {
+		if (isLocalControl(path, controls)) readonlyPaths.add(path);
+	}
+	for (const path of readonlyPaths) {
+		for (const parent of pathPrefixes(path).slice(1)) pinnedParents.add(parent);
+	}
+	// A literal control can be absent while its existing ancestors still need
+	// protection. The fenced delta check reserves the absent name itself.
+	for (const prefix of parents) {
+		const parent = directories.get(prefix);
+		if (parent) pinnedParents.add(parent);
+	}
+	return [...new Set([...readonlyPaths, ...pinnedParents])].sort()
+		.filter((path) => !pathPrefixes(path).slice(1).some((parent) => readonlyPaths.has(parent)))
+		.map((path) => ({ path, readonly: readonlyPaths.has(path) }));
+}
+
 function localBubblewrapArgs(
 	plan: CandidatePlan, base: Awaited<ReturnType<typeof baseEntries>>, runtime: LocalRuntime, role: LeaseRole,
-): { argv: string[]; readonly: string[] } {
+): { argv: string[]; readonly: string[]; pinned: string[] } {
 	const argv = [
 		"--unshare-user", "--disable-userns", "--assert-userns-disabled",
 		"--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
@@ -232,6 +267,7 @@ function localBubblewrapArgs(
 		"--clearenv", "--chdir", "/work",
 	];
 	const readonly = ["/", "/proc"];
+	const pinned: string[] = [];
 	for (const [name, value] of Object.entries({ ...BASE_GUEST_ENV, LD_PRELOAD: LOCAL_CONTROL_LIBRARY })) {
 		argv.push("--setenv", name, value);
 	}
@@ -243,18 +279,15 @@ function localBubblewrapArgs(
 		"--tmpfs", "/home/worker", "--tmpfs", "/run/kit-tmp",
 		role === "implementer" ? "--bind" : "--ro-bind", plan.projection, "/work");
 	if (role === "implementer") {
-		const controls = [...base.projected.keys()].filter((path) => isReadOnlyPath(path, plan.controls));
-		const parents = new Set<string>();
-		for (const path of controls) {
-			for (let parent = dirname(path); parent !== "."; parent = dirname(parent)) parents.add(parent);
+		const mounts = localControlMounts(base.projected.keys(), plan.controls);
+		if (runtime.fixture.dependencies && !mounts.some(({ path }) => path === "package-lock.json")) {
+			mounts.push({ path: "package-lock.json", readonly: true });
 		}
-		// Pin ancestors in place before mounting each control. Writable siblings
-		// stay writable and changes are validated over the whole fenced result.
-		for (const path of [...parents].sort()) argv.push("--bind", join(plan.projection, path), `/work/${path}`);
-		if (runtime.fixture.dependencies && !controls.includes("package-lock.json")) controls.push("package-lock.json");
-		for (const path of controls) {
-			argv.push("--ro-bind", join(plan.projection, path), `/work/${path}`);
-			readonly.push(`/work/${path}`);
+		for (const mount of mounts) {
+			const guestPath = `/work/${mount.path}`;
+			argv.push(mount.readonly ? "--ro-bind" : "--bind", join(plan.projection, mount.path), guestPath);
+			if (mount.readonly) readonly.push(guestPath);
+			else pinned.push(guestPath);
 		}
 	} else readonly.push("/work");
 	for (const path of plan.scratch) argv.push("--tmpfs", `/work/${path}`);
@@ -268,11 +301,11 @@ function localBubblewrapArgs(
 	}
 	argv.push("--remount-ro", "/", "--", "/opt/kit/bin/node", "/opt/kit/helper/main.js",
 		"--protocol=1", `--lease-id=${plan.leaseId}`, `--role=${role}`, "--cwd=/work");
-	return { argv, readonly };
+	return { argv, readonly, pinned };
 }
 
 function validateLocalHandshake(
-	value: unknown, hostNamespaces: readonly string[], readonly: readonly string[], runtime: LocalRuntime,
+	value: unknown, hostNamespaces: readonly string[], readonly: readonly string[], pinned: readonly string[], runtime: LocalRuntime,
 ): void {
 	const proof = (value as { namespaces?: Readonly<Record<string, string>> }).namespaces;
 	if (!proof || LOCAL_NAMESPACE_NAMES.some((name, index) => {
@@ -283,6 +316,8 @@ function validateLocalHandshake(
 	}
 	const mounts = new Set(typeof proof.readonly === "string" ? proof.readonly.split("\n") : []);
 	if (readonly.some((path) => !mounts.has(path))) throw new Error("local namespace is missing a required readonly bind");
+	const writable = new Set(typeof proof.writableWorkMounts === "string" ? proof.writableWorkMounts.split("\n") : []);
+	if (pinned.some((path) => !writable.has(path))) throw new Error("local namespace is missing a pinned control parent");
 }
 
 export interface CandidateReceipt {
@@ -312,7 +347,13 @@ export async function candidatePlan(state: string, leaseId: string, input: Candi
 	if (!UUID_V4.test(leaseId) || !UUID_V4.test(planRevision) || !TASK_ID.test(taskId)) throw new Error("invalid candidate ref identity");
 	const baseTree = assertGitOid(input.baseTree);
 	const scopeBaseTree = assertGitOid(input.scopeBaseTree);
-	const controls = createTaskControls(input.controls);
+	const boundControls = createTaskControls(input.controls);
+	// Reserve the kit's default PRD as well as the configured one while
+	// retaining the original control digest for existing lease journals.
+	const controls: TaskControls = {
+		...boundControls,
+		readOnlyPaths: [DEFAULT_CONFIG.paths.prd, ...boundControls.readOnlyPaths],
+	};
 	const root = controls.root;
 	if ((input.scratch?.length ?? 0) > 1000) throw new Error("too many projection scratch mounts");
 	const scratch = new Set((input.scratch ?? []).map((path) => {
@@ -343,10 +384,11 @@ export async function candidatePlan(state: string, leaseId: string, input: Candi
 	if (refFormat !== "files" && refFormat !== "reftable") throw new Error("unsupported candidate Git ref format");
 	const ref = `refs/kit/${planRevision}/tasks/${taskId}/leases/${leaseId}/candidate`;
 	return { root, common, refFormat, state, leaseId, ref, baseTree, scopeBaseTree, controls, scratch,
+		controlParents: localControlParents(controls),
 		projection: join(state, `${leaseId}.projection`),
 		seal: join(state, `${leaseId}.seal`),
 		digest: digest([1, leaseId, root, common, repoIdentity, refFormat, ref, baseTree, scopeBaseTree,
-			controls.targetPaths, controls.deniedPaths, controls.readOnlyPaths, [...scratch]]),
+			boundControls.targetPaths, boundControls.deniedPaths, boundControls.readOnlyPaths, [...scratch]]),
 	};
 }
 
@@ -369,6 +411,24 @@ function pathPrefixes(path: string): string[] {
 		prefixes.push(path.slice(0, length));
 	}
 	return prefixes;
+}
+
+function localControlParents(controls: TaskControls): Set<string> {
+	return new Set(controls.readOnlyPaths
+		.filter((path) => !path.includes("*"))
+		.flatMap((path) => pathPrefixes(path.toLowerCase().replace(/\/$/, "")).slice(1)));
+}
+
+function isLocalControl(path: string, controls: TaskControls): boolean {
+	return isReadOnlyPath(path, controls) || isReadOnlyPath(`${path}/`, controls);
+}
+
+function assertLocalCandidatePath(path: string, plan: CandidatePlan): void {
+	if (plan.controlParents.has(path.toLowerCase()) ||
+		pathPrefixes(path).some((prefix) => isLocalControl(prefix, plan.controls))) {
+		throw new Error(`read-only local control path: ${JSON.stringify(path)}`);
+	}
+	assertAdmissiblePath(path, plan.controls);
 }
 
 async function baseEntries(plan: CandidatePlan) {
@@ -408,13 +468,13 @@ function candidateChanges(plan: CandidatePlan, manifest: SealedManifest, base: A
 			.update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 		const mode = file.mode === 0o100755 ? "100755" : "100644";
 		if (before?.oid === oid && before.mode === mode) continue;
-		assertAdmissiblePath(file.path, plan.controls);
+		assertLocalCandidatePath(file.path, plan);
 		if (!tracked.has(file.path)) added.push(file.path);
 		changes.push({ path: file.path, mode, oid, bytes });
 	}
 	const removals: CandidateChange[] = [];
 	for (const path of projected.keys()) {
-		assertAdmissiblePath(path, plan.controls);
+		assertLocalCandidatePath(path, plan);
 		removals.push({ path, mode: "0", oid: "0".repeat(plan.baseTree.length) });
 	}
 	return { changes: [...removals, ...changes], added, entries };
@@ -590,7 +650,7 @@ async function writeCandidateTree(plan: CandidatePlan, { changes, entries }: Ret
 		const row = expected.get(path);
 		return row?.oid !== oid || row.mode !== mode;
 	})) throw new Error("candidate Git tree differs from the complete validated result");
-	for (const change of await diffTrees(plan.root, plan.scopeBaseTree, tree)) assertAdmissiblePath(change.path, plan.controls);
+	for (const change of await diffTrees(plan.root, plan.scopeBaseTree, tree)) assertLocalCandidatePath(change.path, plan);
 	const names = new Map<string, string>();
 	for (const { path } of actual) {
 		for (const name of pathPrefixes(path)) {

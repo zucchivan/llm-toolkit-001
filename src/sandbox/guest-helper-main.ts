@@ -151,6 +151,8 @@ async function observeLocalNamespace(role: GuestRole): Promise<Record<string, st
 	return {
 		...proof, nodeVersion: process.versions.node, glibc: report.header.glibcVersionRuntime,
 		readonly: [...mounted].filter(([, flags]) => flags?.includes("ro")).map(([path]) => path).join("\n"),
+		writableWorkMounts: [...mounted].filter(([path, flags]) => path?.startsWith("/work/") && flags?.includes("rw"))
+			.map(([path]) => path).join("\n"),
 	};
 }
 

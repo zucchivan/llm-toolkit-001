@@ -896,7 +896,11 @@ bundle, remeasures the complete fixture, and builds a private projection
 directly from Git objects. Keep the approved artifacts and state parent under
 exclusive operator control during use and recovery. Positive binds provide
 the reviewed runtime, private work view, readonly controls and disposable
-scratch. For project dependencies under `/work/node_modules`, include the
+scratch. The implementer sees protected directory trees as readonly mounts.
+Existing ancestors of individual or absent literal controls are pinned in
+place while writable siblings stay usable. The namespace handshake confirms
+the mounts, and candidate import reserves the absent control names. For
+project dependencies under `/work/node_modules`, include the
 reviewed `guest/work/package-lock.json` in the bundle and bind the exact
 matching project lockfile readonly. The default engine still uses its
 existing run path.
@@ -941,7 +945,9 @@ The real lane takes one caller-supplied mode-0600 JSON input through
 `bundleVersion`, `fixtureLockPath` and `fixtureLockSha256`. Use the exact
 reviewed bundle, prepared rootfs and enrolled disposable Git project. Its
 immutable fixture tree must have `src/canary.txt` with `local fixture`
-followed by LF, a tracked `PROMPT.md`, and no tracked `dist` entries.
+followed by LF, tracked `PROMPT.md`, `evals/nested/control.txt` and
+`.github/workflows/fixture.yml`, and no tracked `src/absent-prd.md` or
+`dist` entries.
 Set `stateParent` to an approved private mode-0700 directory outside both
 checkouts. The conformance lane creates private candidate refs in the
 disposable repository and retains per-case journals and cgroups for review.
@@ -954,6 +960,133 @@ ref remain unchanged. The publication cases reopen the exact UUID and check
 the recovered tree and receipt. Without durable Git success, they check that
 reopen blocks and preserves the visible ref. Run from the approved delegated
 cgroup on the qualified host.
+
+### Qualify on a separate Linux VM
+
+Use a disposable Linux x86_64 VM with SSH and a systemd user session. An
+existing approved lab VM or spare Linux host with cgroup-v2 delegation can
+run the same procedure. Check that the host allows the reviewed Bubblewrap
+binary to create user namespaces and the native launcher to use
+`clone3(CLONE_INTO_CGROUP)` and `cgroup.kill`.
+
+1. Select the exact S5 source commit. With the reviewed toolchain and crate,
+   run `bash sandbox/local/build-launcher.sh "$rust_prefix" "$libc_crate" "$build_stage"`
+   into an empty private build stage. The script compares both launcher builds
+   and both guest control library builds. Rebuild the helper and its
+   dependencies from the same commit using the reviewed offline build recipe.
+   Include the new bytes in the [two-composition and signing workflow](#compose-and-measure-two-trees).
+2. Obtain D1 approval for the receiving host, signed release, exact artifact
+   sources and digests, destinations, commands and privileges. Follow
+   [offline intake and installation](#install-on-each-host)
+   and [fixture measurement](#generate-approve-and-build-the-fixture). Retain
+   the receipts and use their approved paths and pins. In the exact source
+   checkout, use approved host Node and npm with the approved dependency
+   cache. Run `npm ci --offline --ignore-scripts` and `npm run build`.
+   Perform the remaining steps as an unprivileged user.
+3. Use a fresh private `run_dir` outside the source checkout. Set
+   `fixture_receipt` to the successful fixture build result. Set `install_parent`,
+   `bundle_version`, `reviewed_manifest_sha256`, and `installed_fixture_lock`
+   from the approved installation, and use only the separately reviewed
+   `reviewed_fixture_lock_sha256`. For the minimal fixture below, qualify with
+   a bundle without project-specific dependency records.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir -m 700 -- "$run_dir"
+fixture_project="$run_dir/project"
+mkdir -p -- "$fixture_project/src" "$fixture_project/evals/nested" "$fixture_project/.github/workflows" "$run_dir/state"
+printf 'local fixture\n' > "$fixture_project/src/canary.txt"
+printf 'Fixture controls\n' > "$fixture_project/PROMPT.md"
+printf 'Nested fixture control\n' > "$fixture_project/evals/nested/control.txt"
+printf '# Local fixture only\n' > "$fixture_project/.github/workflows/fixture.yml"
+git init --template= "$fixture_project"
+git -C "$fixture_project" add -f -- PROMPT.md src/canary.txt evals/nested/control.txt .github/workflows/fixture.yml
+base_tree=$(git -C "$fixture_project" write-tree)
+
+python3 - "$run_dir" "$base_tree" "$install_parent/$bundle_version" "$bundle_version" \
+  "$reviewed_manifest_sha256" "$installed_fixture_lock" "$reviewed_fixture_lock_sha256" "$fixture_receipt" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+work, tree, installed, version, manifest_pin, lock, lock_pin, receipt = sys.argv[1:]
+work = Path(work).resolve(strict=True)
+installed = Path(installed).resolve(strict=True)
+lock = Path(lock).resolve(strict=True)
+rootfs = Path(json.loads(Path(receipt).read_text())["directory"]).resolve(strict=True)
+manifest = installed / "manifest.json"
+manifest_bytes = manifest.read_bytes()
+if hashlib.sha256(manifest_bytes).hexdigest() != manifest_pin or hashlib.sha256(lock.read_bytes()).hexdigest() != lock_pin:
+    raise SystemExit("approved manifest or fixture lock digest differs")
+inventory = json.loads(manifest_bytes)
+if inventory["bundleVersion"] != version or any(file["role"] == "dependency" for file in inventory["files"]):
+    raise SystemExit("expected the approved bundle version without project dependencies")
+paths = {file["role"]: str(installed / file["path"]) for file in inventory["files"]}
+profile = work / "profile.json"
+with profile.open("x") as out:
+    json.dump({
+        "version": 1,
+        "installation": {"localLauncher": paths["launcher"], "bwrap": paths["bwrap"], "helper": paths["helper"]},
+        "projects": [{"root": str(work / "project"), "backends": ["local"], "toolchainId": "s5", "publicValues": {}}],
+        "toolchains": {"s5": {"manifestSha256": manifest_pin, "rootfs": str(rootfs)}},
+    }, out)
+with (work / "conformance.json").open("x") as out:
+    json.dump({
+        "profilePath": str(profile), "projectRoot": str(work / "project"), "stateParent": str(work / "state"),
+        "baseTree": tree, "manifestPath": str(manifest), "bundleVersion": version,
+        "fixtureLockPath": str(lock), "fixtureLockSha256": lock_pin,
+    }, out)
+PY
+```
+
+In the approved SSH session, start a delegated shell as the same user.
+Inside that shell, set `kit_source`, `trusted_node`, and `run_dir` to the
+approved canonical paths, and `reviewed_source_sha` to the full reviewed
+source commit.
+
+```bash
+systemd-run --user --scope --property=Delegate=yes bash --noprofile --norc
+# Run the following in the new shell.
+set -euo pipefail
+set -o noclobber
+umask 077
+test "$(id -u)" -ne 0
+test "$(uname -s -m)" = 'Linux x86_64'
+test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+cg_rel=$(awk -F: '$1 == "0" && $2 == "" { print $3 }' /proc/self/cgroup)
+test -n "$cg_rel"
+test "$cg_rel" != /
+test -w "/sys/fs/cgroup$cg_rel"
+{
+  uname -srmo
+  stat -fc %T /sys/fs/cgroup
+  cat /proc/self/cgroup
+} > "$run_dir/host.txt"
+cd -- "$kit_source"
+test "$(git rev-parse HEAD)" = "$reviewed_source_sha"
+printf '%s\n' "$reviewed_source_sha" > "$run_dir/source-commit"
+if KIT_TEST_BACKEND=local KIT_TEST_LOCAL_INPUT="$run_dir/conformance.json" \
+  "$trusted_node" ./node_modules/vitest/vitest.mjs run test/sandbox-conformance.test.ts \
+  2>&1 | tee "$run_dir/conformance.log"; then
+  qualification_status=0
+else
+  qualification_status=$?
+fi
+printf '%s\n' "$qualification_status" > "$run_dir/conformance.exit"
+(
+  cd -- "$run_dir"
+  sha256sum source-commit host.txt conformance.log conformance.exit > evidence.sha256
+)
+```
+
+The explicit lane must exit zero with every case passing. While the
+delegated shell is still open, retain the log, exact source and artifact pins,
+kernel and delegation observations, and per-case journals. A blocked run or
+interrupted controller needs the original delegation and boot for recovery.
+Keep the evidence private and give the reviewer its digests and the recorded
+outcome. Qualification applies to the reviewed artifacts and host setup used.
 
 ## Implementation dispatch
 
