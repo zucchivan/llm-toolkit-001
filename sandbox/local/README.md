@@ -969,7 +969,11 @@ run the same procedure. Check that the host allows the reviewed Bubblewrap
 binary to create user namespaces and the native launcher to use
 `clone3(CLONE_INTO_CGROUP)` and `cgroup.kill`.
 
-1. Select the exact S5 source commit. With the reviewed toolchain and crate,
+1. Select the exact S5 source commit. If the build requires acquiring inputs
+   or installing compiler assets, obtain D1 approval for those actions before
+   provisioning the build host. Record the host, sources, provenance,
+   versions, digests or inventories, canonical destinations, commands and
+   privileges. With the reviewed toolchain and crate,
    run `bash sandbox/local/build-launcher.sh "$rust_prefix" "$libc_crate" "$build_stage"`
    into an empty private build stage. The script compares both launcher builds
    and both guest control library builds. Rebuild the helper and its
