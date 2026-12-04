@@ -1,0 +1,47 @@
+name: Hosted loop tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/hosted-tests.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-loop-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hosted-loop:
+    name: Scripted loop and recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install CLI dependencies
+        run: npm ci
+
+      - name: Typecheck CLI
+        run: npm run typecheck
+
+      - name: Exercise the built CLI on the scripted demo
+        run: npm test -- test/m0-release.test.ts
+
+      - name: Check interrupted stages, spending admission, and verifier decisions
+        run: >-
+          npm test --
+          test/interrupted-stage.test.ts
+          test/budget-admission.test.ts
+          test/verifier-skeptic.test.ts

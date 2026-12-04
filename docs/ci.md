@@ -1,11 +1,15 @@
 # Continuous integration
 
-Run the relevant local checks before reporting a change ready. Open or update a
-pull request when the task authorizes GitHub delivery.
+Standard GitHub-hosted Ubuntu is the default build and test environment. Run
+source, whitespace and private-path checks locally as appropriate. Record the
+tested revision, workflow and outcome. Open or update a pull request when the
+task authorizes GitHub delivery.
 
-## Local verification
+## Verification commands
 
-Run the relevant checks from the repository root with Node 24.
+Run the relevant checks from the repository root with Node 24 on the hosted
+runner. These commands also describe how to reproduce a check on an operator's
+disposable runner.
 
 ```bash
 npm ci
@@ -36,13 +40,37 @@ using scripted model replies. The job also syntax-checks the sandbox shell
 scripts and runs the Rust launcher's locked test suite.
 
 The scripted tests need no provider keys. Native tests that require specific
-bundle tooling or a delegated cgroup remain part of the host-specific
-verification. [Native setup and verification](../sandbox/local/README.md)
+bundle tooling or a delegated cgroup remain part of the deferred sandbox
+qualification. [Native setup and verification](../sandbox/local/README.md)
 
 Standard hosted runners are free for this public repository. GitHub Actions
 uses a read-only token and SHA-pinned actions. Dependabot proposes monthly
 action and npm updates, with CLI and UI npm updates grouped separately.
 [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
+## Focused hosted loop tests
+
+**Hosted loop tests** runs on `ubuntu-24.04` with Node 24 and the core lockfile.
+It checks types, runs the built CLI release smoke, and exercises interrupted
+stages, spending admission and skeptic review with scripted fixtures. It runs on
+pull requests changing its workflow and can be dispatched manually once the
+workflow is on the default branch. The full `CI checks` job remains the required
+merge check. [Focused workflow](../.github/workflows/hosted-tests.yml) ·
+[Manual workflow runs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+
+Extend the focused workflow with deterministic CLI cases first. Run process
+restart cases in the same job with the same disposable fixture and state.
+Use reviewed synthetic projects and keep provider credentials, private source
+and raw run state out of the workflow, its logs and artifacts. Test model spend
+later in a separately authorized manual pilot using a reviewed revision,
+dedicated limited credentials and `delivery = "none"`. Publish only reviewed
+aggregate results. A fresh runner isolates the job from the workstation. The
+CLI and project commands share the job environment.
+
+Keep exact private evidence outside all Git worktrees. Public records can name
+the tested commit, public runner label, check outcomes and reviewed aggregate
+metrics. Keep private repository and artifact locators, local paths,
+credentials, raw transcripts and raw logs out of public records.
 
 ## Main branch rules
 

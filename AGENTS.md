@@ -21,8 +21,10 @@ for a fresh session. See [the skill](.agents/skills/next-prompt/SKILL.md).
   confident in the change and the relevant checks pass. Keep unrelated edits
   out of each commit.
 - Push only when the user explicitly asks you to push.
-- Run the relevant checks locally before reporting a change ready. Open or
-  update a pull request only when the task authorizes GitHub delivery.
+- Use standard GitHub-hosted Ubuntu for build and test verification. Local
+  source, diff, and workflow checks are fine. Record pending hosted checks
+  before calling work ready. Open or update a pull request only when the task
+  authorizes GitHub delivery. See [CI verification](docs/ci.md).
 - Do not revert uncommitted changes you did not create; inspect `git status`
   first and build on top.
 - Keep the CLI as the engine/automation interface; the UI invokes it, never
