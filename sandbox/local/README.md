@@ -7,8 +7,11 @@ Ubuntu. This runbook is for resuming native qualification on a qualified host.
 The S2 native source and offline build script are present.
 The bundle format, offline validator, composer, archive intake and native
 installer and fixture builder are available for offline setup. Live
-installation, real fixture pins, enrollment and the production adapter remain
-pending on the main branch. The local adapter stays non-default until M1-P05.
+installation, real fixture pins and enrollment remain pending. S4 is on main
+and the S5 opt-in adapter and conformance source are retained on a separate
+draft branch. Keep P03 open pending real conformance and reviewer acceptance.
+P04/P05 remain gated on P03 acceptance. The local adapter stays non-default
+until M1-P05.
 [Current engineering sequence](../../docs/engineering-plan/README.md#current-sequence)
 
 ## Approved choices (2026-11-26)

@@ -58,14 +58,18 @@ workflow is on the default branch. The full `CI checks` job remains the required
 merge check. [Focused workflow](../.github/workflows/hosted-tests.yml) ·
 [Manual workflow runs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
 
-Extend the focused workflow with deterministic CLI cases first. Run process
-restart cases in the same job with the same disposable fixture and state.
-Use reviewed synthetic projects and keep provider credentials, private source
-and raw run state out of the workflow, its logs and artifacts. Test model spend
-later in a separately authorized manual pilot using a reviewed revision,
-dedicated limited credentials and `delivery = "none"`. Publish only reviewed
-aggregate results. A fresh runner isolates the job from the workstation. The
-CLI and project commands share the job environment.
+Use the full job for routine evidence and the focused job for targeted runs.
+When adding a built-CLI restart case, run both invocations in the same job
+against the same disposable fixture and durable state. Keep provider
+credentials, private source and raw run state out of the workflows, logs and
+artifacts.
+
+Live-model evaluation is deferred. Before authorizing a manual pilot, choose
+an available disposable runner and reviewed revision, keep provider credentials
+out of project subprocesses, set provider-side spend limits and set
+`[delivery]` mode to `"none"`. Publish only reviewed aggregate results. The
+CLI and project commands share the job environment under the current host
+execution model.
 
 Keep exact private evidence outside all Git worktrees. Public records can name
 the tested commit, public runner label, check outcomes and reviewed aggregate
