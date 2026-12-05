@@ -9,11 +9,10 @@ requirement is implemented. Do not modify roadmap ideas or weaken guarantees.
 ## Verification environment
 
 Use the standard GitHub-hosted `ubuntu-24.04` runner and Node 24 for ordinary
-build and test commands. [CI verification](../ci.md) defines the full and
-focused jobs. Use synthetic projects and scripted providers for default checks.
-Keep fixture state in the same job when testing close/reopen and interruption.
-Use a reviewed, separately authorized manual job for live model evaluation.
-Native qualification remains deferred and requires the qualified-host runbook.
+build and test commands. The required `CI checks` job is the baseline. Use
+synthetic projects and scripted providers. Keep fixture state in the same job
+when testing close/reopen and interruption. Live-model evaluation and native
+qualification are deferred. [CI verification](../ci.md)
 
 Publish only repository-relative commands and paths, public runner labels,
 tested revisions, check outcomes and reviewed aggregate results. Keep exact
@@ -123,20 +122,19 @@ platforms/adapters remain unavailable. No live-model, live-PR, savings, latency 
 containment claim may be inferred from mocks. Real backend measurements must be
 explicitly labeled with host, pin and method, never generalized benchmarks.
 
-## Active work — hosted baseline and trusted-project pilot
+## Active work — hosted verification for trusted projects
 
-The next verification is the full CI check and the focused hosted loop workflow
-on the reviewed revision. Follow the [current sequence](README.md#current-sequence)
-for test expansion and the live-model pilot. Record a hosted check as pending
+Use full CI on the reviewed revision. Run the focused workflow when a targeted
+run is useful. Follow the [current sequence](README.md#current-sequence) for
+scripted test expansion and eligible M2 work. Record a hosted check as pending
 until a run on the intended revision has completed.
 
 ### Deferred packet — M1-P03 at S5
 
-The main branch contains S4. Retain the separate S5 work and existing evidence.
-Ordinary hosted results cover product and scripted recovery behavior. P03 still requires reviewed build inputs, a
-reviewed native bundle and fixture, a qualified host, and accepted real
-conformance evidence before P04/P05 can advance. The record below describes
-the earlier P03 work.
+S4 is on main. The S5 adapter source and its evidence are retained on the
+separate draft branch. P03 remains open. P04/P05 require reviewed build inputs,
+a reviewed native bundle and fixture, a qualified host, and accepted real
+conformance evidence. The record below describes the earlier P03 work.
 
 P03 has a bounded helper ABI/stdio adapter, an optional trusted launcher
 selection, and a standalone native launcher verified on the development host.

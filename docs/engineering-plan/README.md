@@ -556,39 +556,34 @@ on an unimplemented prerequisite instead of treating a green suite as proof.
 
 ### Current sequence
 
-1. **Establish the hosted baseline.** Use standard GitHub-hosted `ubuntu-24.04`
-   and Node 24 for build and test verification. Run the full CI check and the
-   focused hosted loop workflow on the reviewed revision. Expand scripted
-   coverage for CLI repair and restart with the same disposable project, plus
-   spend admission and criterion evidence. Record the results against the
-   tested commit. [CI verification](../ci.md)
-2. **Measure a trusted-project pilot.** After the scripted baseline passes,
-   use existing fixed role assignments on a synthetic Node project. Compare a
-   strong implementer and a cheaper implementer from another provider against
-   the same starting tree, requirements, gates and independent acceptance
-   checks. Hold planner and verifier assignments constant. Record spend across
-   all attempts per correctly accepted task, completion rate, false approvals,
-   retries and human interventions. Keep the pilot manual, use an
-   operator-controlled disposable runner, and use `delivery = "none"`.
-   Obtain separate authorization for live model spend and credentials.
-3. **Dispatch the cost and routing work.** If the pilot shows lower cost at
-   comparable correctness and completion, start with M2-P01 and follow packet
-   dependencies through usage accounting, the labeled routing evaluation and
-   opt-in activation. If the result is inconclusive, narrow the task class or
-   gather more evidence before activating routing. The scripted evaluation is
-   still required before activation. [M2 packets](M2.md)
-4. **Revisit native containment when needed.** Pause M1-P03 during S5,
-   with S4 on main and qualification open. M1-P04 and later containment packets remain gated on
-   the native evidence. Continue to use trusted projects only in an
-   operator-controlled runner. Reopen M1 when built-in isolation is a product
-   requirement and a qualified host and approved artifacts are available.
-   [M1 packets](M1.md)
+1. **Verify the trusted-project CLI on hosted Ubuntu.** Use the required
+   `CI checks` job on GitHub-hosted `ubuntu-24.04` with Node 24 as the routine
+   build and test gate. Record results against the tested revision. Use the
+   focused job for optional targeted runs. Expand scripted coverage for CLI
+   repair and process restart with the same disposable project, spend
+   admission and criterion evidence. [CI verification](../ci.md)
+2. **Dispatch eligible M2 work.** Start with M2-P01 after the hosted baseline
+   passes. Follow packet dependencies and check that each packet's prerequisites
+   hold on the current trusted-project CLI. Retry isolation, usage accounting
+   and offline evaluation can proceed under these rules. [M2 packets](M2.md)
+3. **Defer live-model evaluation and routing activation.** Resume the pilot
+   only with separate authorization for the runner, credentials and spend.
+   Compare fixed implementer assignments on paired synthetic tasks, holding
+   planner, verifier and independent acceptance checks constant. Agree on
+   correctness thresholds and cost provenance before running. Record spend
+   across attempts per correctly accepted task, completion, false approvals,
+   retries and human interventions. Keep routing activation gated on the
+   labeled offline evaluation and a pilot decision supporting activation.
+4. **Defer native containment qualification.** S4 is on main and the S5 adapter
+   source is retained separately. Keep M1-P03 open and P04/P05 gated until
+   reviewed artifacts and a qualified host are available and real conformance
+   is accepted. Use only trusted projects on an operator-controlled runner.
+   The certified probe requirements at M3 exit also gate M4. [M1 packets](M1.md)
 
 Each bold **ID & Title** starts one dispatch. Follow its dependency fields and
-work one packet at a time. M0 remains a merge/release prerequisite. M2 can use
-the trusted-project lane after the pilot, subject to the inherited-boundary
-review in its packet sheet. M3 and M4 remain downstream. Record shipped
-doc/default changes in the packet that switches them on.
+work one packet at a time. M0 remains a merge/release prerequisite. M3 and M4
+remain downstream. Record shipped doc/default changes in the packet that
+switches them on.
 
 | Milestone | Packet sheet | Exit condition |
 |---|---|---|
