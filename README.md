@@ -16,7 +16,7 @@ Suppose the process stops after review while opening a pull request. The CLI rec
 
 ## Choose where to spend your model budget
 
-Each project sets a provider and model for three jobs in `.orch/config.toml`.
+Choose a provider and model for each role in `.orch/config.toml`. You can mix providers in one run and swap the model for any role while keeping the same planning, implementation, and verification workflow.
 
 | Role | Job |
 | --- | --- |
@@ -24,12 +24,12 @@ Each project sets a provider and model for three jobs in `.orch/config.toml`.
 | Implementer | Edits files for one approved task. A repair attempt gets feedback from the failed check or review. |
 | Verifier | Reviews the candidate against each criterion and cites evidence. By default, a fresh second review challenges a primary approval. Both passes use the configured verifier model. |
 
-The table shows an example role configuration. Check your installed provider catalog for model availability. [Shipped defaults](template/.orch/config.toml)
+This example uses the open-weight DeepSeek V4.1 Flash as the implementer. Check your installed provider catalog for model availability. [Shipped defaults](template/.orch/config.toml)
 
 | Role table | `provider` | `modelId` |
 | --- | --- | --- |
 | `[roles.planner]` | `anthropic` | `claude-opus-5-5` |
-| `[roles.implementer]` | `openai` | `gpt-6-luna` |
+| `[roles.implementer]` | `deepseek` | [`deepseek-flash`](https://api-docs.deepseek.com/news/news261017/) |
 | `[roles.verifier]` | `openai` | `gpt-6.2-sol` |
 
 **Planned for M2.** New projects will start routine coding on the cheaper implementer. The proposed policy calls on the planner’s more capable model in the following cases.
