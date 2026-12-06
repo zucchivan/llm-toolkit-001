@@ -1,8 +1,8 @@
 # llm-toolkit-001
 
-Command-line tool for running coding agents against a set of requirements in an existing Git repository. Use it when you want to delegate a multi-step change while keeping control of what gets built and seeing why each change was accepted.
+Command-line tool for running coding agents against a set of requirements in an existing Git repository. It’s meant for work that spans many tasks. Once you approve the plan, you can leave the loop running under a configured spending limit and step in when it needs a decision.
 
-You approve the task plan, and the kit implements and verifies one task at a time. It records the checks and review for the exact Git tree it accepts, and saves progress so you can resume an interrupted run.
+The kit uses separate model roles to plan, implement, and verify. It works through approved tasks one at a time, records the checks and review for each accepted Git tree, and saves progress so you can resume an interrupted run.
 
 The kit includes an optional local web UI for following and controlling runs. You can extend it or build your own UI around the same CLI interfaces for run status, task history, diffs, and verification results. [Web UI](#more-ways-to-use-the-kit) · [UI integration contract](ui/PRD.md#appendix-a--core-seam-required-additive)
 
