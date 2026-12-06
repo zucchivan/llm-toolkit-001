@@ -1,8 +1,8 @@
 # llm-toolkit-001
 
-Give the CLI a requirements document and a Git repository. It breaks the work into tasks, waits for you to approve the plan, then works through it one task at a time. Each accepted change has a Git tree you can inspect and a record of the checks it passed.
+llm-toolkit-001 is a command-line tool for running coding agents against a set of requirements in an existing Git repository. Use it when you want to delegate a multi-step change while keeping control of what gets built and seeing why each change was accepted.
 
-In the included demo, the coding model writes a search filter that only matches exact case. The requirement says search should ignore case. A test runs the filter, catches the mistake, and sends the failure back for repair. The next attempt passes.
+You approve the task plan, and the kit implements and verifies one task at a time. It records the checks and review for the exact Git tree it accepts, and saves progress so you can resume an interrupted run.
 
 ## Why run one task at a time?
 
@@ -22,15 +22,13 @@ Each project sets a provider and model for three jobs in `.orch/config.toml`.
 | Implementer | Edits files for one approved task. A repair attempt gets feedback from the failed check or review. |
 | Verifier | Reviews the candidate against each criterion and cites evidence. By default, a fresh second review challenges a primary approval. Both passes use the configured verifier model. |
 
-**Available today.** For example, you can ask Claude Opus 5.5 to break down the requirements, use GPT-6 Luna for routine coding, and give GPT-6 Sol the independent review. To try that combination, edit the three role tables in `.orch/config.toml` before planning. These are example assignments. Each role uses its configured model across attempts. [Shipped defaults](template/.orch/config.toml)
+The table shows an example role configuration. Check your installed provider catalog for model availability. [Shipped defaults](template/.orch/config.toml)
 
 | Role table | `provider` | `modelId` |
 | --- | --- | --- |
 | `[roles.planner]` | `anthropic` | `claude-opus-5-5` |
 | `[roles.implementer]` | `openai` | `gpt-6-luna` |
-| `[roles.verifier]` | `openai` | `gpt-6-sol` |
-
-OpenAI also offers GPT-6.2 Sol (`gpt-6.2-sol`). Check the installed kit’s provider catalog for availability before selecting it. [OpenAI model details](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+| `[roles.verifier]` | `openai` | `gpt-6.2-sol` |
 
 **Planned for M2.** New projects will start routine coding on the cheaper implementer. The proposed policy calls on the planner’s more capable model in the following cases.
 
@@ -40,6 +38,8 @@ OpenAI also offers GPT-6.2 Sol (`gpt-6.2-sol`). Check the installed kit’s prov
 The policy keeps the same retry and spending limits. Existing configurations keep their fixed model assignments. M2 calls for an evaluation before routing is activated. [Routing rules](docs/engineering-plan/README.md#section-3-data-model-config-schema--seam-changes) · [Evaluation and rollout](docs/engineering-plan/M2.md)
 
 ## Try the demo without API keys
+
+In the included demo, the coding model writes a search filter that only matches exact case. The requirement says search should ignore case. A test runs the filter, catches the mistake, and sends the failure back for repair. The next attempt passes.
 
 From the kit checkout, use Node 24 and Git. The CLI supports Node 22.19 and later. The demo itself needs at least 23.6 to run its TypeScript files directly.
 
