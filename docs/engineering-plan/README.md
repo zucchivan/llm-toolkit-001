@@ -547,14 +547,48 @@ type ReadReply<T> = {ok:true;value:T}|{ok:false;status:400|404|409;reason:string
 
 ## Section 4: Phased Implementation Roadmap (DAG for Smaller Models)
 
-**M1 onwards:** read and follow [the packet execution contract](IMPLEMENTATION.md)
+Read and follow [the packet execution contract](IMPLEMENTATION.md)
 before dispatch. Its obligation map, boundary tests, effect/recovery table,
 per-packet evidence file and review-before-advancement rule are mandatory.
 M0 merged through `0648037`; this records history, not blanket certification of
 all §2/§3 invariants. Audit inherited boundaries touched by a packet and block
 on an unimplemented prerequisite instead of treating a green suite as proof.
 
-Read the applicable sheet as part of this section. Each bold **ID & Title** starts one dispatch. Use numeric milestone/packet order as the default dispatch order; begin new work at **M1-P01** (M0 is historical). Dependency fields name earlier prerequisites; inherit their proofs transitively. Do not dispatch dependent work on red/missing packet acceptance. One packet at a time, no concurrent changes even where the dependency graph would allow them. M0 is a **hard merge/release gate** before M1–M4. Packets preparing internal helpers do not advertise unconnected behavior. Historical changelog entries remain historical. Record shipped doc/default changes in the packet that switches them on, not just in the final audit.
+### Current sequence
+
+1. **Establish the hosted baseline.** Use standard GitHub-hosted `ubuntu-24.04`
+   and Node 24 for build and test verification. Run the full CI check and the
+   focused hosted loop workflow on the reviewed revision. Expand scripted
+   coverage for CLI repair and restart with the same disposable project, plus
+   spend admission and criterion evidence. Record the results against the
+   tested commit. [CI verification](../ci.md)
+2. **Measure a trusted-project pilot.** After the scripted baseline passes,
+   use existing fixed role assignments on a synthetic Node project. Compare a
+   strong implementer and a cheaper implementer from another provider against
+   the same starting tree, requirements, gates and independent acceptance
+   checks. Hold planner and verifier assignments constant. Record spend across
+   all attempts per correctly accepted task, completion rate, false approvals,
+   retries and human interventions. Keep the pilot manual, use an
+   operator-controlled disposable runner, and use `delivery = "none"`.
+   Obtain separate authorization for live model spend and credentials.
+3. **Dispatch the cost and routing work.** If the pilot shows lower cost at
+   comparable correctness and completion, start with M2-P01 and follow packet
+   dependencies through usage accounting, the labeled routing evaluation and
+   opt-in activation. If the result is inconclusive, narrow the task class or
+   gather more evidence before activating routing. The scripted evaluation is
+   still required before activation. [M2 packets](M2.md)
+4. **Revisit native containment when needed.** Preserve M1-P03 at S5 with
+   qualification open. M1-P04 and later containment packets remain gated on
+   the native evidence. Continue to use trusted projects only in an
+   operator-controlled runner. Reopen M1 when built-in isolation is a product
+   requirement and a qualified host and approved artifacts are available.
+   [M1 packets](M1.md)
+
+Each bold **ID & Title** starts one dispatch. Follow its dependency fields and
+work one packet at a time. M0 remains a merge/release prerequisite. M2 can use
+the trusted-project lane after the pilot, subject to the inherited-boundary
+review in its packet sheet. M3 and M4 remain downstream. Record shipped
+doc/default changes in the packet that switches them on.
 
 | Milestone | Packet sheet | Exit condition |
 |---|---|---|
@@ -564,7 +598,16 @@ Read the applicable sheet as part of this section. Each bold **ID & Title** star
 | M3 | [Brownfield and greenfield](M3.md) | Mixed JS/Go evidence and consent; bootstrapped CLI passes an actual separately run smoke gate |
 | M4 | [Read contract and parity audit](M4.md) | Locked side-car truth; package-only consumer and automated doc/template checks |
 
-For **every** packet: read `AGENTS.md`, `docs/api-map.md`, `src/engine/kit.ts`, `src/engine/harness.ts`, this file's relevant ADRs/types, the indicated paths and their tests; for UI targets also `ui/PRD.md` and `ui/CHANGELOG.md`. Commands run from repo root with dependencies installed, Node >=22.19 (use Node 24 for reproducible CI). Brace lists in **Target Paths** mean exactly the listed alternatives, not a whole directory. New named paths may be created. `npm test -- test/x.test.ts` is the repo's `vitest run`; `npm run typecheck` runs `tsc -p tsconfig.json --noEmit`. No network/API keys for default tests. After M1-P05, built-CLI positive execution tests (including UI `test:e2e`) require a provisioned, certified backend; run the local release lane with `KIT_TEST_BACKEND=local`. Ordinary CI runs the deterministic unit/in-process fixture tests and unprovisioned production-CLI refusal tests. No test env var may grant a production host execution path. Check the packet's doc/template criterion alongside its targeted tests. No modifying tests merely to hide a change in guarantees. Do not touch the user's untracked roadmap or commit without an explicit order.
+For **every** packet, read `AGENTS.md`, `docs/api-map.md`, `src/engine/kit.ts`,
+`src/engine/harness.ts`, the relevant ADRs/types, and the indicated paths and
+tests. For UI targets also read `ui/PRD.md` and `ui/CHANGELOG.md`. Run packet
+verification from the repo root on hosted Ubuntu with Node 24. Brace lists in
+**Target Paths** enumerate exact alternatives. New named paths may be created.
+Default test execution uses scripted fixtures without API keys. If M1-P05 is
+eventually activated, positive built-CLI and UI end-to-end execution will require
+the certified release lane. Test environment variables grant no production
+execution authority. Verify the doc/template criteria alongside targeted tests.
+Follow the packet execution contract for delivery and evidence.
 
 ## Section 5: Risks, Unknowns & Pre-Execution Spikes
 

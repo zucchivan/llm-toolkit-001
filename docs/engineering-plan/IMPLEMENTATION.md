@@ -6,6 +6,21 @@ missed boundary ordering, incomplete pricing and crash-window failures.
 M0 and its post-review fixes are history, not proof that every inherited
 requirement is implemented. Do not modify roadmap ideas or weaken guarantees.
 
+## Verification environment
+
+Use the standard GitHub-hosted `ubuntu-24.04` runner and Node 24 for ordinary
+build and test commands. [CI verification](../ci.md) defines the full and
+focused jobs. Use synthetic projects and scripted providers for default checks.
+Keep fixture state in the same job when testing close/reopen and interruption.
+Use a reviewed, separately authorized manual job for live model evaluation.
+Native qualification remains deferred and requires the qualified-host runbook.
+
+Publish only repository-relative commands and paths, public runner labels,
+tested revisions, check outcomes and reviewed aggregate results. Keep exact
+private evidence outside Git worktrees. Exclude live keys, private locations,
+raw provider output, local host details and private artifact handles from
+tracked evidence, public workflow logs and artifacts.
+
 ## One dispatch, bounded steps
 
 Implement ONE packet per session. If it does not fit, stop at a named internal
@@ -28,8 +43,9 @@ Use this order within each packet:
    public caller, including close/reopen with durable state retained. Tests must
    assert forbidden effects did NOT happen, not only that an error was returned.
 5. **Close:** update the packet's operator docs/templates, run its targeted
-   commands, and inspect the diff against strict paths/non-goals. Before marking
-   the packet complete run core typecheck/build/tests and diff check, plus UI
+   commands on hosted Ubuntu, and inspect the diff against strict paths/non-goals.
+   Before marking the packet complete run core typecheck/build/tests and diff
+   check, plus UI
    typecheck/check/tests when UI code or seam behavior changed. Run required real
    lanes only on qualified hosts; record unavailable lanes as BLOCKED, not green.
    Full release lanes remain required at cutover/milestone exits. Do not rerun
@@ -107,7 +123,20 @@ platforms/adapters remain unavailable. No live-model, live-PR, savings, latency 
 containment claim may be inferred from mocks. Real backend measurements must be
 explicitly labeled with host, pin and method, never generalized benchmarks.
 
-### Active packet — M1-P03: S5 opt-in adapter source available, certification still blocked
+## Active work — hosted baseline and trusted-project pilot
+
+The next verification is the full CI check and the focused hosted loop workflow
+on the reviewed revision. Follow the [current sequence](README.md#current-sequence)
+for test expansion and the live-model pilot. Record a hosted check as pending
+until a run on the intended revision has completed.
+
+### Deferred packet — M1-P03 at S5
+
+Keep the S5 source and existing evidence. Ordinary hosted results cover product
+and scripted recovery behavior. P03 still requires reviewed build inputs, a
+reviewed native bundle and fixture, a qualified host, and accepted real
+conformance evidence before P04/P05 can advance. The record below describes
+the earlier P03 work.
 
 P03 has a bounded helper ABI/stdio adapter, an optional trusted launcher
 selection, and a standalone native launcher verified on the development host.

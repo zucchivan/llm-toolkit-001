@@ -10,7 +10,7 @@ Each task starts from the last accepted change. Even independent tasks wait thei
 
 Suppose the process stops after review while opening a pull request. The CLI records acceptance and publication separately. On restart it checks what happened to that PR. If it can confirm the outcome, it can continue. If the outcome is uncertain, it stops for recovery before starting the next task. [Result and recovery contract](docs/project-contract.md#m0-p14-serial-candidate-and-result-contract)
 
-**Use trusted projects only.** Coding tools, gate commands, and baseline probes currently execute on the host. Linux containment using bubblewrap, a Rust launcher, and versioned toolchain bundles is under development. [Local sandbox status](sandbox/local/README.md)
+**Use trusted projects only.** Coding tools, gate commands, and baseline probes run in the same environment as the CLI. Use a disposable runner you control when you want to keep those runs off your workstation. Built-in Linux containment is deferred. [Hosted testing](docs/ci.md) · [Local sandbox status](sandbox/local/README.md)
 
 ## Choose where to spend your model budget
 
@@ -118,4 +118,4 @@ For a quarantined task, `resolve --retry` grants a fresh attempt from the last a
 - Send context to the next wave with `llm-toolkit-001 handoff "note"`. Inspect a retained candidate with `llm-toolkit-001 verify --task TASK_ID`.
 - Follow a run in the browser with the optional local web UI. It has its own installation and release cycle. [Web UI setup](ui/README.md) · [UI requirements](ui/PRD.md)
 - Configure gates, optional TypeSafe assessments, and what to keep under `.orch/`. Runtime records are private and ignored by default. [Project contract](docs/project-contract.md) · [Loop concepts](docs/concepts.md)
-- Verify CLI changes locally with `npm run typecheck`, `npm run build`, and `npm test`. GitHub Actions reruns the checks on pull requests to `main`. [CI and branch rules](docs/ci.md) · [Release checks](docs/project-contract.md#m0-release--migration-checklist-m0-p19) · [Pinned runtime APIs](docs/api-map.md) · [Engineering plan](docs/engineering-plan/README.md)
+- GitHub Actions runs CLI typecheck, build, and tests on standard Ubuntu for pull requests to `main`. The focused workflow exercises the scripted release smoke and selected recovery and review tests. [CI and branch rules](docs/ci.md) · [Release checks](docs/project-contract.md#m0-release--migration-checklist-m0-p19) · [Pinned runtime APIs](docs/api-map.md) · [Engineering plan](docs/engineering-plan/README.md)

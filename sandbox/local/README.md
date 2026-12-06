@@ -1,13 +1,15 @@
 # Linux local sandbox — setup and implementation status
 
-**Approved product design; not yet a shipped/certified backend.** The current
-loop still executes project tools/gates/probes on the host. Use trusted projects
-and fixtures only. The S2 native source and offline build script are present.
+**Built-in containment is deferred at M1-P03/S5.** The current loop executes
+project tools, gates and probes in the CLI's environment. Use trusted projects
+and fixtures only. Ordinary builds and tests run on standard GitHub-hosted
+Ubuntu. This runbook is for resuming native qualification on a qualified host.
+The S2 native source and offline build script are present.
 The bundle format, offline validator, composer, archive intake and native
 installer and fixture builder are available for offline setup. Live
 installation, real fixture pins and enrollment remain pending. The opt-in S5
-adapter and conformance entry point are available for source review. The loop
-will continue using its existing backend through M1-P05 cutover.
+adapter and conformance entry point are available for source review.
+[Current engineering sequence](../../docs/engineering-plan/README.md#current-sequence)
 
 ## Approved choices (2026-11-26)
 
