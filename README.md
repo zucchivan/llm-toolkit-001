@@ -1,6 +1,6 @@
 # llm-toolkit-001
 
-Command-line tool for running coding agents against a set of requirements in an existing Git repository. It’s meant for work that spans many tasks. Once you approve the plan, you can leave the loop running under a configured spending limit and step in when it needs a decision.
+Command-line tool for running coding agents against a set of requirements in an existing Git repository. It’s meant for work that spans many tasks. You own your loop by choosing the model provider for each role, approving the plan, and setting the spending limit. Once the run starts, you can leave it working and step in when it needs a decision.
 
 The kit uses separate model roles to plan, implement, and verify. It works through approved tasks one at a time, records the checks and review for each accepted Git tree, and saves progress so you can resume an interrupted run.
 
