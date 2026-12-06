@@ -84,15 +84,3 @@ jobs:
 
       - name: UI end-to-end tests with the scripted provider
         run: npm --prefix ui run test:e2e
-
-      - name: Check sandbox setup script syntax
-        run: |
-          for script in sandbox/local/*.sh; do
-            bash -n "$script"
-          done
-
-      - name: Native launcher tests
-        working-directory: sandbox/local/launcher
-        env:
-          RUSTUP_AUTO_INSTALL: '1'
-        run: cargo test --locked

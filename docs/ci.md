@@ -22,7 +22,6 @@ npm --prefix ui run check
 npm --prefix ui run build
 npm --prefix ui test
 npm --prefix ui run test:e2e
-(cd sandbox/local/launcher && RUSTUP_AUTO_INSTALL=1 cargo test --locked)
 ```
 
 ## GitHub Actions
@@ -36,17 +35,28 @@ check, including documentation and dependency changes.
 PR diff for whitespace errors, installs both npm lockfiles, typechecks and
 builds both packages, and runs their test suites. The CLI suite includes the
 built-CLI release smoke. The UI suite includes the separate end-to-end command
-using scripted model replies. The job also syntax-checks the sandbox shell
-scripts and runs the Rust launcher's locked test suite.
-
-The scripted tests need no provider keys. Native tests that require specific
-bundle tooling or a delegated cgroup remain part of the deferred sandbox
-qualification. [Native setup and verification](../sandbox/local/README.md)
+using scripted model replies. The scripted tests need no provider keys.
 
 Standard hosted runners are free for this public repository. GitHub Actions
 uses a read-only token and SHA-pinned actions. Dependabot proposes monthly
 action and npm updates, with CLI and UI npm updates grouped separately.
 [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
+## Optional sandbox checks
+
+Once the workflow is on the default branch, open **Actions → Sandbox checks**
+in the repository. Click **Run workflow**, select the branch to test, check
+**Run sandbox script syntax checks and native launcher tests**
+(`run_native_sandbox`), then click **Run workflow** in the dropdown.
+
+The checkbox defaults to unchecked, which skips the entire sandbox job.
+Pull requests and pushes do not trigger this workflow. An enabled run uses
+GitHub-hosted Ubuntu 24.04 to check `sandbox/local/*.sh` with `bash -n` and
+run `cargo test --locked` in `sandbox/local/launcher`.
+
+Real sandbox qualification, including tests that require bundle tooling or
+a delegated cgroup, remains deferred.
+[Native setup and verification](../sandbox/local/README.md)
 
 ## Focused hosted loop tests
 

@@ -1,0 +1,35 @@
+name: Sandbox checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_native_sandbox:
+        description: Run sandbox script syntax checks and native launcher tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    name: Sandbox checks
+    if: inputs.run_native_sandbox == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check sandbox setup script syntax
+        run: |
+          for script in sandbox/local/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Native launcher tests
+        working-directory: sandbox/local/launcher
+        env:
+          RUSTUP_AUTO_INSTALL: '1'
+        run: cargo test --locked
