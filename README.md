@@ -1,12 +1,14 @@
 # llm-toolkit-001
 
-llm-toolkit-001 is a command-line tool for running coding agents against a set of requirements in an existing Git repository. Use it when you want to delegate a multi-step change while keeping control of what gets built and seeing why each change was accepted.
+Command-line tool for running coding agents against a set of requirements in an existing Git repository. Use it when you want to delegate a multi-step change while keeping control of what gets built and seeing why each change was accepted.
 
 You approve the task plan, and the kit implements and verifies one task at a time. It records the checks and review for the exact Git tree it accepts, and saves progress so you can resume an interrupted run.
 
+The kit includes an optional local web UI for following and controlling runs. You can extend it or build your own UI around the same CLI interfaces for run status, task history, diffs, and verification results. [Web UI](#more-ways-to-use-the-kit) · [UI integration contract](ui/PRD.md#appendix-a--core-seam-required-additive)
+
 ## Why run one task at a time?
 
-Each task starts from the last accepted change. Even independent tasks wait their turn, so a parallel orchestrator can finish those sooner. The benefit here is a single history you can follow from the plan revision you approved to the exact Git tree each check and review examined. Your checkout stays available throughout the run.
+Each task starts from the last accepted change. That avoids having to merge competing edits from concurrent tasks and surfaces integration problems as each change is checked on top of the work already accepted. Agents work from a single known baseline, and human reviewers can see what each task changed and which checks ran on that exact Git tree. Independent tasks also wait their turn, so they can take longer than they would in parallel. Your checkout stays available throughout the run.
 
 Suppose the process stops after review while opening a pull request. The CLI records acceptance and publication separately. On restart it checks what happened to that PR. If it can confirm the outcome, it can continue. If the outcome is uncertain, it stops for recovery before starting the next task. [Result and recovery contract](docs/project-contract.md#m0-p14-serial-candidate-and-result-contract)
 
